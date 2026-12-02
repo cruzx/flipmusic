@@ -19,18 +19,18 @@ import Photos
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.playerEconomyMode) private var economyMode
+    @Environment(\.accessibilityReduceMotion) private var reduceCardMotion
     @AppStorage("duoOuterLayoutEnabled") private var duoOuterLayoutEnabled = false
     @State private var isDuoQueuePresented = false
     @State private var activeTab: AppTab = .home
     @State private var isFlexPlayerPresented = false
-    @State private var dismissedAutomaticFold = false
     @State private var hasActiveFold = false
     @State private var nowPlaying = DemoSong.library[0]
     @StateObject private var musicConnector = MusicConnectionManager()
     @State private var isPlayerCardVisible = false
     @State private var isPlayerCardExpanded = false
     @State private var isPlayerCardContentVisible = false
-    @State private var isPlayerPillHiddenForExpansion = false
     @State private var isPlayerCardDismissing = false
     @State private var playerMorphProgress: CGFloat = 0
     @State private var playerPillFrame: CGRect = .zero
@@ -85,14 +85,11 @@ struct ContentView: View {
     private var settingsBackdropBlur: CGFloat {
         activeTab == .settings ? 16 : 0
     }
-    private var playerBackdropBlur: CGFloat {
-        isPlayerCardVisible ? 18 : 0
-    }
     private var loadingBackdropBlur: CGFloat {
         isInitialLibraryLoadingVisible ? 24 : 0
     }
     private var sceneBackdropBlur: CGFloat {
-        settingsBackdropBlur + playerBackdropBlur + loadingBackdropBlur
+        settingsBackdropBlur + (isPlayerCardVisible ? 0 : loadingBackdropBlur)
     }
     private var isPlaybackVisuallyActive: Bool {
         musicConnector.isPlaying || musicConnector.isPlaybackTransitioning
@@ -127,9 +124,9 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
         GeometryReader { proxy in
-            let division = DuoGeometry.division(in: proxy)
-            let showsAutomaticFold = division != nil && !dismissedAutomaticFold && activeTab != .settings
+            let division = DuoGeometry.playerDivision(in: proxy)
             let isLandscape = proxy.size.width > proxy.size.height
+            let showsAutomaticFold = division != nil && activeTab != .settings
             let usesDuoLayout = duoOuterLayoutEnabled && !isLandscape
             let duoRailWidth: CGFloat = 0
             let homeColumnCount = isLandscape ? 5 : 4
@@ -141,30 +138,29 @@ struct ContentView: View {
                 .ignoresSafeArea()
 
             if activeTab == .settings {
-                ProfilePage(connector: musicConnector, onShowFlexPlayer: {
+                ProfilePage(connector: musicConnector, allowsSuitcase: division != nil, onShowFlexPlayer: {
                     isFlexPlayerPresented = true
                 }) {
-                    withAnimation(.smooth(duration: 0.24, extraBounce: 0.0)) {
-                        activeTab = .home
-                    }
+                    activeTab = .home
                 }
-                .transition(.opacity)
                 .zIndex(20)
-            } else {
+            } else if !showsAutomaticFold {
             ScrollView(showsIndicators: false) {
+                let showCoverGlow = isHomeSurfaceVisible && isPlaybackVisuallyActive
+                    && visibleHomeSongs.contains { $0.id == nowPlaying.id }
                 HStack(alignment: .top, spacing: spacing) {
                     ForEach(Array(0..<homeColumnCount), id: \.self) { column in
                         LazyVStack(spacing: spacing) {
                             ForEach(songSlotsForColumn(column, columnCount: homeColumnCount)) { slot in
                                 HomeInteractiveSongSquare(
-                                    frontSong: visibleHomeSongs[slot.id],
-                                    backSong: homePendingSongs.indices.contains(slot.id) ? homePendingSongs[slot.id] : visibleHomeSongs[slot.id],
+                                    frontSong: slot.song,
+                                    backSong: homePendingSongs.indices.contains(slot.id) ? homePendingSongs[slot.id] : slot.song,
                                     displayedSong: slot.song,
                                     isPlaying: slot.song.id == nowPlaying.id,
-                                    gravity: homeCoverGravity(for: slot, columnCount: homeColumnCount),
+                                    gravity: showCoverGlow ? homeCoverGravity(for: slot.song) : .zero,
                                     isFlipping: isHomeFlipping && homeFlippingIndices.contains(slot.id),
                                     isAppearing: homeAppearingFlipIndices.contains(slot.id),
-                                    isMotionPaused: isPlayerCardVisible || scenePhase != .active,
+                                    isMotionPaused: !isHomeSurfaceVisible || economyMode,
                                     flipGeneration: homeFlipGeneration,
                                     variation: homeFlipVariations[slot.id] ?? .zero,
                                     onTap: {
@@ -200,7 +196,6 @@ struct ContentView: View {
             )
             .blur(radius: sceneBackdropBlur, opaque: false)
             .scaleEffect(activeTab == .settings ? 0.985 : (isPlayerCardVisible ? 0.985 : 1))
-            .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: activeTab)
             .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: isPlayerCardVisible)
             .zIndex(0)
 
@@ -226,7 +221,7 @@ struct ContentView: View {
                         } else {
                             GreetingBadge(
                                 mood: currentTimeMood,
-                                isPaused: isPlayerCardVisible || scenePhase != .active
+                                isPaused: !isHomeSurfaceVisible || economyMode
                             )
                         }
                     }
@@ -259,14 +254,14 @@ struct ContentView: View {
                 Spacer()
             }
             .blur(radius: sceneBackdropBlur, opaque: false)
-            .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: activeTab)
             .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: isPlayerCardVisible)
             .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: isLandscape)
             .zIndex(6)
 
             if isPlayerCardVisible {
                 ZStack {
-                    Color.black.opacity(0.42)
+                    // A scrim separates the card without re-blurring the live cover wall.
+                    Color.black.opacity(isPlayerCardExpanded ? 0.58 : 0)
                         .ignoresSafeArea()
 
                     GeometryReader { cardProxy in
@@ -282,6 +277,7 @@ struct ContentView: View {
                             isPlaying: musicConnector.isPlaying,
                             isContentVisible: isPlayerCardContentVisible,
                             isLandscape: playerIsLandscape,
+                            usesExternalPresentation: true,
                             onClose: hidePlayerCard,
                             onSwipeDismiss: completePlayerCardDismiss,
                             onTogglePlayback: toggleCurrentPlayback,
@@ -300,14 +296,19 @@ struct ContentView: View {
                             x: cardProxy.size.width / 2,
                             y: playerIsLandscape ? cardProxy.size.height / 2 : cardProxy.size.height * 0.46 + 30
                         )
+                        .offset(y: isPlayerCardExpanded || reduceCardMotion || playerIsLandscape
+                                ? 0 : cardProxy.size.height * 0.57)
+                        .opacity(isPlayerCardExpanded ? 1 : 0)
+                        .allowsHitTesting(isPlayerCardContentVisible)
+                        .accessibilityHidden(!isPlayerCardContentVisible)
                     }
                 }
                 .ignoresSafeArea()
-                .transition(.opacity)
+                .task { await runPlayerCardEntry() }
                 .zIndex(9)
             }
 
-            if isPlayerPillHiddenForExpansion == false {
+            if !isPlayerCardVisible {
                 VStack {
                     Spacer()
                     BottomNavigationBar(
@@ -341,7 +342,6 @@ struct ContentView: View {
                 .offset(y: isPlayerCardVisible ? 36 : 0)
                 .allowsHitTesting(isPlayerCardVisible == false)
                 .accessibilityHidden(isPlayerCardVisible)
-                .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: activeTab)
                 .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: isPlayerCardVisible)
                 .zIndex(8)
             }
@@ -353,6 +353,7 @@ struct ContentView: View {
             }
 
             }
+
         }
         .accessibilityHidden(showsAutomaticFold)
         .allowsHitTesting(!showsAutomaticFold)
@@ -363,7 +364,8 @@ struct ContentView: View {
                     nowPlaying: playerDisplaySong,
                     isPlaying: musicConnector.isPlaying,
                     isPlaybackLoading: musicConnector.isPlaybackTransitioning,
-                    onClose: { dismissedAutomaticFold = true },
+                    divisionFrame: division,
+                    onClose: { activeTab = .settings },
                     onTogglePlayback: {
                         Task { await musicConnector.togglePlayback(for: playerDisplaySong, in: flexBrowseSongs) }
                     },
@@ -375,12 +377,9 @@ struct ContentView: View {
             }
 
         }
-        .onChange(of: dismissedAutomaticFold) { _, _ in updateIdleTimerState() }
         .onChange(of: division, initial: true) { _, frame in
             hasActiveFold = frame != nil
             if frame != nil { duoOuterLayoutEnabled = true }
-            if frame == nil { dismissedAutomaticFold = false }
-            updateIdleTimerState()
         }
         .toolbar {
             if usesDuoLayout && !showsAutomaticFold && !isPlayerCardVisible && activeTab == .home {
@@ -435,14 +434,21 @@ struct ContentView: View {
             musicConnector.startPlaybackSync()
             refreshAvailableHomeSongs()
             syncHomeSongsIfNeeded()
-            shakeObserver.start()
-            scheduleHomeIdleDrift()
-            updateIdleTimerState()
         }
         .onChange(of: scenePhase) { _, newPhase in
             musicConnector.handleScenePhase(newPhase)
-            updateIdleTimerState()
-            if isHomeSurfaceVisible {
+        }
+        .onChange(of: isHomeSurfaceVisible, initial: true) { _, visible in
+            if !visible {
+                if isHomeFlipping {
+                    resetHomeFlipState()
+                    isHomeLoadingMore = false
+                    isHomeAppendingMore = false
+                }
+            }
+        }
+        .onChange(of: isHomeSurfaceVisible && !economyMode, initial: true) { _, enabled in
+            if enabled {
                 shakeObserver.start()
                 scheduleHomeIdleDrift()
             } else {
@@ -457,40 +463,10 @@ struct ContentView: View {
             resetHomeFlipState()
             stopHomeDrift()
             shakeObserver.stop()
-            UIApplication.shared.isIdleTimerDisabled = false
         }
         .onReceive(musicConnector.$currentSong.compactMap { $0 }) { song in
             guard song.id != nowPlaying.id else { return }
             nowPlaying = song
-        }
-        .onChange(of: activeTab) { _, newValue in
-            if newValue == .home {
-                if isHomeSurfaceVisible { shakeObserver.start() }
-                scheduleHomeIdleDrift()
-            } else {
-                shakeObserver.stop()
-                stopHomeDrift()
-            }
-        }
-        .onChange(of: isPlayerCardVisible) { _, isVisible in
-            updateIdleTimerState()
-            if isVisible {
-                stopHomeDrift()
-                shakeObserver.stop()
-            } else if isHomeSurfaceVisible {
-                shakeObserver.start()
-                scheduleHomeIdleDrift()
-            }
-        }
-        .onChange(of: isFlexPlayerPresented) { _, isPresented in
-            updateIdleTimerState()
-            if isPresented {
-                shakeObserver.stop()
-                stopHomeDrift()
-            } else if isHomeSurfaceVisible {
-                shakeObserver.start()
-                scheduleHomeIdleDrift()
-            }
         }
         .onReceive(musicConnector.$songCacheRevision.dropFirst()) { _ in
             refreshAvailableHomeSongs()
@@ -513,15 +489,10 @@ struct ContentView: View {
                 isPlayerCardVisible = false
                 isPlayerCardExpanded = false
                 isPlayerCardContentVisible = false
-                isPlayerPillHiddenForExpansion = false
             }
         }
     }
 
-    }
-
-    private func updateIdleTimerState() {
-        UIApplication.shared.isIdleTimerDisabled = (isPlayerCardVisible || isFlexPlayerPresented || (hasActiveFold && !dismissedAutomaticFold)) && scenePhase == .active
     }
 
     private func playHomeSong(_ song: DemoSong) {
@@ -618,14 +589,8 @@ struct ContentView: View {
         return nil
     }
 
-    private func homeCoverGravity(for slot: HomeSongSlot, columnCount: Int) -> HomeCoverGravity {
-        guard musicConnector.isPlaying || musicConnector.isPlaybackTransitioning,
-              visibleHomeSongs.contains(where: { $0.id == nowPlaying.id }) else {
-            return .zero
-        }
-
-        let relation = coverRelationScore(slot.song, to: nowPlaying)
-        return HomeCoverGravity(offset: .zero, scale: 1, glow: relation)
+    private func homeCoverGravity(for song: DemoSong) -> HomeCoverGravity {
+        HomeCoverGravity(offset: .zero, scale: 1, glow: coverRelationScore(song, to: nowPlaying))
     }
 
     private func coverRelationScore(_ song: DemoSong, to target: DemoSong) -> CGFloat {
@@ -654,56 +619,52 @@ struct ContentView: View {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         playerCardPlaybackSongs = playerPlaybackSongs
         activeTab = .player
+        isPlayerCardExpanded = false
         isPlayerCardContentVisible = false
         isPlayerCardDismissing = false
-        isPlayerPillHiddenForExpansion = false
         isPlayerCardVisible = true
-        UIApplication.shared.isIdleTimerDisabled = true
-        ensureHomeHasEnoughSongsIfNeeded()
+    }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-            guard isPlayerCardVisible else { return }
-            withAnimation(.easeOut(duration: 0.16)) {
-                isPlayerCardContentVisible = true
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
-            guard isPlayerCardVisible, isPlayerCardDismissing == false else { return }
-            isPlayerPillHiddenForExpansion = true
-        }
+    @MainActor
+    private func runPlayerCardEntry() async {
+        do {
+            try await Task.sleep(for: .milliseconds(20))
+            guard isPlayerCardVisible, !isPlayerCardDismissing else { return }
+            let animation: Animation = reduceCardMotion
+                ? .easeOut(duration: 0.18)
+                : .interpolatingSpring(mass: 1, stiffness: 240, damping: 26, initialVelocity: 0)
+            withAnimation(animation) { isPlayerCardExpanded = true }
+            try await Task.sleep(for: .milliseconds(reduceCardMotion ? 180 : 360))
+            guard isPlayerCardVisible, !isPlayerCardDismissing else { return }
+            isPlayerCardContentVisible = true
+        } catch { return }
     }
 
     private func hidePlayerCard() {
-        guard isPlayerCardVisible else { return }
-        UIApplication.shared.isIdleTimerDisabled = false
-        isPlayerPillHiddenForExpansion = false
+        guard isPlayerCardVisible, !isPlayerCardDismissing else { return }
+        isPlayerCardDismissing = true
+        isPlayerCardContentVisible = false
+        withAnimation(.easeIn(duration: 0.22)) { isPlayerCardExpanded = false }
 
-        withAnimation(.easeOut(duration: 0.18)) {
-            isPlayerCardDismissing = true
-            isPlayerCardContentVisible = false
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            guard isPlayerCardDismissing else { return }
             completePlayerCardDismiss()
         }
     }
 
     private func completePlayerCardDismiss() {
         guard isPlayerCardVisible else { return }
-
-        UIApplication.shared.isIdleTimerDisabled = false
-
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             isPlayerCardVisible = false
+            isPlayerCardExpanded = false
             isPlayerCardContentVisible = false
             activeTab = .home
         }
-
         isPlayerCardDismissing = false
-        isPlayerPillHiddenForExpansion = false
         playerCardPlaybackSongs = []
+        ensureHomeHasEnoughSongsIfNeeded()
     }
 
     private func songsForColumn(_ column: Int, columnCount: Int = 4) -> [DemoSong] {
@@ -713,13 +674,14 @@ struct ContentView: View {
     }
 
     private func songSlotsForColumn(_ column: Int, columnCount: Int = 4) -> [HomeSongSlot] {
-        visibleHomeSongs.indices.compactMap { index in
+        let gridSongs = visibleHomeSongs
+        return gridSongs.indices.compactMap { index in
             guard index % columnCount == column else { return nil }
             return HomeSongSlot(
                 id: index,
                 row: index / columnCount,
                 column: column,
-                song: displayedHomeSong(at: index)
+                song: gridSongs[index]
             )
         }
     }
@@ -898,7 +860,7 @@ struct ContentView: View {
     }
 
     private func loadMoreHomeSongsIfNeeded(_ slot: HomeSongSlot) {
-        guard activeTab != .settings else { return }
+        guard activeTab == .home else { return }
         guard isHomeLoadingMore == false else { return }
         if visibleHomeSongs.count < 24 {
             ensureHomeHasEnoughSongsIfNeeded()
@@ -936,7 +898,7 @@ struct ContentView: View {
     }
 
     private func ensureHomeHasEnoughSongsIfNeeded(targetCount: Int = 96) {
-        guard activeTab != .settings else { return }
+        guard activeTab == .home else { return }
         guard isHomeLoadingMore == false else { return }
         guard visibleHomeSongs.filter({ $0.isHomeSurfacePlayable && $0.isPlaceholder == false }).count < targetCount else { return }
 
@@ -966,7 +928,7 @@ struct ContentView: View {
             var page = startPage
             var attempts = 0
             while !Task.isCancelled,
-                  activeTab != .settings,
+                  activeTab == .home,
                   visibleHomeSongs.filter({ $0.isHomeSurfacePlayable && $0.isPlaceholder == false }).count < targetCount,
                   attempts < 4 {
                 let additions = await musicConnector.loadMoreDiscoverySongs(page: page)
@@ -998,6 +960,11 @@ struct ContentView: View {
 
     @discardableResult
     private func appendHomeSongsWithFlip(_ additions: [DemoSong]) -> Int {
+        guard isHomeSurfaceVisible else {
+            isHomeLoadingMore = false
+            isHomeAppendingMore = false
+            return appendHomeSongsWithoutFlip(additions)
+        }
         guard additions.isEmpty == false else { return 0 }
         let additions = Array(additions.prefix(72))
         let currentHasOnlyLoadingCards = homeSongs.contains {
@@ -1123,7 +1090,7 @@ struct ContentView: View {
             for item in timeline.sorted(by: { $0.startMs < $1.startMs }) {
                 try? await Task.sleep(for: .milliseconds(max(0, item.startMs - lastStart)))
                 lastStart = item.startMs
-                guard !Task.isCancelled, isHomeFlipping, homeFlipGeneration == generation else { return }
+                guard !Task.isCancelled, isHomeSurfaceVisible, isHomeFlipping, homeFlipGeneration == generation else { return }
                 generator.impactOccurred(intensity: 0.52)
             }
 
@@ -1519,7 +1486,7 @@ struct ContentView: View {
     }
 
     private func registerHomeInteraction(resetDrift: Bool = true) {
-        guard isHomeSurfaceVisible else { return }
+        guard isHomeSurfaceVisible, !economyMode else { return }
         scheduleHomeIdleDrift(resetDrift: resetDrift)
     }
 
@@ -1534,14 +1501,10 @@ struct ContentView: View {
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled else { return }
             guard isHomeSurfaceVisible else { return }
-            var target: CGFloat = 1
-            while !Task.isCancelled, isHomeSurfaceVisible {
-                withAnimation(.easeInOut(duration: 9)) {
-                    homeDriftAmount = target
-                }
-                target *= -1
-                try? await Task.sleep(for: .seconds(9))
-            }
+            withAnimation(.easeInOut(duration: 9)) { homeDriftAmount = 1 }
+            try? await Task.sleep(for: .seconds(9))
+            guard !Task.isCancelled, isHomeSurfaceVisible else { return }
+            withAnimation(.easeInOut(duration: 9)) { homeDriftAmount = 0 }
         }
     }
 
@@ -1559,7 +1522,7 @@ struct ContentView: View {
     }
 
     private var isHomeSurfaceVisible: Bool {
-        scenePhase == .active && activeTab != .settings && !isPlayerCardVisible && !isFlexPlayerPresented && !(hasActiveFold && !dismissedAutomaticFold)
+        scenePhase == .active && activeTab == .home && !isPlayerCardVisible && !isFlexPlayerPresented && !hasActiveFold
     }
 
     private func topOffset(for column: Int) -> CGFloat {
@@ -1925,6 +1888,7 @@ private struct InitialLibraryLoadingOverlay: View {
 
 private struct ProfilePage: View {
     @ObservedObject var connector: MusicConnectionManager
+    var allowsSuitcase = false
     var onShowFlexPlayer: () -> Void = {}
     let onClose: () -> Void
     @AppStorage("duoOuterLayoutEnabled") private var duoOuterLayoutEnabled = false
@@ -1960,12 +1924,13 @@ private struct ProfilePage: View {
                 .padding(.top, proxy.safeAreaInsets.top)
                 .offset(y: -45)
 
-                BadgePhysicsPanel(songs: connector.discoverySongs)
-                    .frame(height: min(180, proxy.size.height * 0.24))
-                    .padding(.top, 15)
-                    .padding(.bottom, 0)
-                    .allowsHitTesting(false)
-                    .offset(y: -75)
+                Image(systemName: "music.note.list")
+                    .font(.system(size: 42, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 64)
+                    .offset(y: -35)
+                    .accessibilityHidden(true)
 
                 SettingsContentStack(connector: connector) {
                     MusicConnectionControl(
@@ -2006,13 +1971,14 @@ private struct ProfilePage: View {
                     .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
                     .accessibilityIdentifier("duo-layout-toggle")
 
+                    if allowsSuitcase {
                     Button(action: onShowFlexPlayer) {
                         HStack(spacing: 12) {
                             Image(systemName: "rectangle.split.1x2")
                                 .font(.system(size: 22))
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("悬停模式").font(.headline)
-                                Text("上屏歌词，下屏封面队列")
+                                Text("Duo 播放器").font(.headline)
+                                Text("正在播放与歌曲队列 · iPhone Duo")
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.65))
                             }
@@ -2025,6 +1991,7 @@ private struct ProfilePage: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("open-flex-player")
+                    }
 
                     PlaylistCuratorPanel(connector: connector)
 
@@ -2052,7 +2019,7 @@ private struct ProfilePage: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 20)
                 .padding(.top, 4)
-                .offset(y: -75)
+                .offset(y: -30)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -2285,7 +2252,7 @@ private struct SettingsContentStack<Content: View>: View {
 
     var body: some View {
         ScrollView(showsIndicators: false) {
-            VStack(spacing: 12) {
+            LazyVStack(spacing: 12) {
                 content
             }
             .padding(.top, 2)
@@ -2739,11 +2706,8 @@ private struct ArtistPlaybackPanel: View {
     @ObservedObject var connector: MusicConnectionManager
     let onSelectArtist: (String) -> Void
 
-    private var options: [ArtistPlaybackOption] {
-        connector.artistPlaybackOptions
-    }
-
     var body: some View {
+        let options = connector.artistPlaybackOptions
         VStack(alignment: .leading, spacing: 10) {
             Menu {
                 ForEach(options) { option in
@@ -2767,7 +2731,7 @@ private struct ArtistPlaybackPanel: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(.white.opacity(0.68))
 
-                        Text(statusText)
+                        Text(options.isEmpty ? "暂无可播放歌手" : "\(options.count) 位歌手")
                             .font(.system(size: 15, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
@@ -2801,16 +2765,6 @@ private struct ArtistPlaybackPanel: View {
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
         }
-        .onAppear {
-            PlayerArtworkWarmupCache.shared.preload(songs: options.map(\.previewSong))
-        }
-        .onChange(of: options.map(\.id)) { _, _ in
-            PlayerArtworkWarmupCache.shared.preload(songs: options.map(\.previewSong))
-        }
-    }
-
-    private var statusText: String {
-        return options.isEmpty ? "暂无可播放歌手" : "\(options.count) 位歌手"
     }
 }
 
@@ -3984,7 +3938,6 @@ private final class MusicConnectionManager: ObservableObject {
         switch phase {
         case .active:
             startPlaybackSync()
-            syncPlaybackState()
             _ = playbackCoreState.returnToForeground(
                 observedSongID: playingSongID,
                 progress: currentPlaybackProgress,
@@ -4002,7 +3955,19 @@ private final class MusicConnectionManager: ObservableObject {
         }
     }
 
-    private var currentPlaybackProgress: TimeInterval {
+    var playbackDuration: TimeInterval {
+        let seconds = previewAudioPlayer?.currentItem?.duration.seconds ?? musicPlayer.nowPlayingItem?.playbackDuration ?? currentSong?.mediaItem?.playbackDuration ?? 0
+        return seconds.isFinite ? max(0, seconds) : 0
+    }
+
+    func seekPlayback(to seconds: TimeInterval) {
+        guard seconds.isFinite else { return }
+        let target = min(max(0, seconds), playbackDuration)
+        if let previewAudioPlayer { previewAudioPlayer.seek(to: CMTime(seconds: target, preferredTimescale: 600)) }
+        else { musicPlayer.currentPlaybackTime = target }
+    }
+
+    var currentPlaybackProgress: TimeInterval {
         if let previewAudioPlayer {
             let seconds = previewAudioPlayer.currentTime().seconds
             return seconds.isFinite ? max(0, seconds) : 0
@@ -4797,10 +4762,6 @@ private final class MusicConnectionManager: ObservableObject {
         homeFeedRequestID &+= 1
 
         let seedSongs = homeFeedSeedSongs()
-        if isInitialLibraryLoading, seedSongs.isEmpty {
-            isHomeFeedRefreshing = false
-            return
-        }
         let sessionSalt = homeFeedSessionSalt
         let requestID = homeFeedRequestID
         let provisionalFeed = provisionalHomeFeedSongs(sessionSalt: sessionSalt)
@@ -4852,6 +4813,16 @@ private final class MusicConnectionManager: ObservableObject {
         let isStartupPass = isInitialLibraryLoading
         let storefronts = homeFeedStorefronts(sessionSalt: sessionSalt)
         let profile = musicTasteProfile(from: seedSongs)
+        // A new installation has no seeds. Publish a small playable catalog before
+        // fetching the full chart/recommendation mix so the UI can load immediately.
+        if seedSongs.isEmpty && homeFeedSongs.isEmpty {
+            let firstSongs = await fetchAppleCatalogSongs(
+                queries: Array(homeFeedFrontDoorQueries(from: profile).prefix(2)),
+                seedSongs: [], maxCount: 12, idBase: 1_100_000,
+                profile: profile, storefronts: storefronts
+            )
+            if !firstSongs.isEmpty { return firstSongs }
+        }
         let chartLayers = await fetchHomeChartLayers(
             storefronts: storefronts,
             seedSongs: seedSongs,
@@ -5298,13 +5269,24 @@ private final class MusicConnectionManager: ObservableObject {
         var seenStoreIDs = Set(seedSongs.compactMap(\.storeID))
         let palettes = DemoSong.library.map(\.colors)
 
+        // Fetch covers concurrently; serial network waits used to hold the entire
+        // catalog back until every image had finished or timed out.
+        let coverTracks = Array(tracks.prefix(maxCount))
+        let artworkByID = await withTaskGroup(of: (String, UIImage?).self) { group in
+            for track in coverTracks {
+                group.addTask { (track.trackID, await ITunesSearchClient.artworkImage(from: track.artworkURL100)) }
+            }
+            var images: [String: UIImage] = [:]
+            for await (id, image) in group { if let image { images[id] = image } }
+            return images
+        }
         for track in tracks {
             guard results.count < maxCount else { break }
             let songKey = normalizedSongKey(title: track.trackName, artist: track.artistName)
             guard seenKeys.insert(songKey).inserted else { continue }
             guard seenStoreIDs.insert(track.trackID).inserted else { continue }
 
-            let artworkImage = await ITunesSearchClient.artworkImage(from: track.artworkURL100)
+            let artworkImage = artworkByID[track.trackID]
             let palette = palettes[(results.count + track.trackName.count) % palettes.count]
             let magicColor = artworkImage?.magicAverageColor ?? UIColor(songPalette: palette)
             results.append(
@@ -5315,6 +5297,7 @@ private final class MusicConnectionManager: ObservableObject {
                     colors: palette,
                     storeID: track.trackID,
                     previewURL: track.previewURL,
+                    artworkURL: track.artworkURL100,
                     artworkImage: artworkImage,
                     backdropImage: artworkImage?.playerBackdropImage,
                     magicColor: Color(uiColor: magicColor),
@@ -5737,8 +5720,10 @@ private struct BadgePhysicsPanel: View {
     @State private var lastCollisionHapticAt: Date = .distantPast
     @State private var isSimulationAwake = true
     @State private var settledFrameCount = 0
+    @Environment(\.playerEconomyMode) private var economyMode
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private let frameRate = Timer.publish(every: 1.0 / 20.0, on: .main, in: .common).autoconnect()
+    private var motionEnabled: Bool { scenePhase == .active && !economyMode && !reduceMotion }
     private let minimumVisualMovement: CGFloat = 1.8
     private let sleepVelocity: CGFloat = 4
     private let gravityStrength: CGFloat = 260
@@ -5753,15 +5738,10 @@ private struct BadgePhysicsPanel: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onAppear {
-                motion.start()
-                resetBadges(in: proxy.size)
-            }
-            .onDisappear {
-                motion.stop()
-            }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active { motion.start() } else { motion.stop() }
+            .onAppear { resetBadges(in: proxy.size) }
+            .onDisappear { motion.stop() }
+            .onChange(of: motionEnabled, initial: true) { _, enabled in
+                if enabled { motion.start() } else { motion.stop() }
             }
             .onChange(of: proxy.size) { _, newSize in
                 resetBadges(in: newSize)
@@ -5769,9 +5749,13 @@ private struct BadgePhysicsPanel: View {
             .onChange(of: panelSongs.map(\.id)) { _, _ in
                 resetBadges(in: proxy.size, force: true)
             }
-            .onReceive(frameRate) { _ in
-                guard scenePhase == .active else { return }
-                stepBadges(in: proxy.size)
+            .task(id: motionEnabled && isSimulationAwake ? proxy.size : nil) {
+                guard motionEnabled, isSimulationAwake else { return }
+                while !Task.isCancelled, isSimulationAwake {
+                    stepBadges(in: proxy.size)
+                    do { try await Task.sleep(for: .milliseconds(50), tolerance: .milliseconds(8)) }
+                    catch { return }
+                }
             }
             .onReceive(motion.$gravity.dropFirst()) { _ in
                 settledFrameCount = 0
@@ -6088,10 +6072,10 @@ private struct BottomNavigationBar: View {
     let onMoodSeek: (CGFloat) -> Void
 
     private var pillWidth: CGFloat {
-        let title = isPlaybackLoading ? "歌曲加载中" : (isPlaying ? nowPlaying.title : "FlipMusic")
-        let subtitle = isPlaybackLoading ? "" : (isPlaying ? nowPlaying.artist : "A simple way to listen music")
+        let title = isPlaybackLoading ? "歌曲加载中" : nowPlaying.title
+        let subtitle = isPlaybackLoading ? "" : nowPlaying.artist
         let titleWidth = measuredTextWidth(title, size: 14, weight: .bold)
-        let subtitleWidth = measuredTextWidth(subtitle, size: isPlaying ? 12 : 11, weight: .medium)
+        let subtitleWidth = measuredTextWidth(subtitle, size: 12, weight: .medium)
         let textWidth = max(titleWidth, subtitleWidth)
         let chromeWidth: CGFloat = 11 + 38 + 10 + 8 + 34 + 12
         return min(max(chromeWidth + textWidth + 8, 190), maximumWidth)
@@ -6114,7 +6098,6 @@ private struct BottomNavigationBar: View {
                 onNext: onNext,
                 onMoodSeek: onMoodSeek
             )
-            .id(nowPlaying.id)
         }
         .frame(width: pillWidth)
         .scaleEffect(isDropTargeted ? 1.10 : 1)
@@ -6422,8 +6405,48 @@ private struct MusicParticleSpec {
     let hasGlow: Bool
 }
 
-/// Uses the system's active division region; ordinary orientation is never a hinge signal.
+/// Shared cover-color categories for the home wall and Duo classic queue.
+/// Presents the album and queue layout with Duo's settings control.
 private struct FlexPlayerView: View {
+    let songs: [DemoSong]
+    let nowPlaying: DemoSong
+    let isPlaying: Bool
+    let isPlaybackLoading: Bool
+    var divisionFrame: CGRect? = nil
+    let onClose: () -> Void
+    let onTogglePlayback: () -> Void
+    let onSongChange: (DemoSong) -> Void
+
+    var body: some View {
+        GeometryReader { proxy in
+            let insets = proxy.safeAreaInsets
+            ZStack(alignment: .topLeading) {
+                ClassicDuoPlayerView(
+                    songs: songs, nowPlaying: nowPlaying,
+                    isPlaying: isPlaying, isPlaybackLoading: isPlaybackLoading,
+                    divisionFrame: divisionFrame, onClose: onClose,
+                    onTogglePlayback: onTogglePlayback, onSongChange: onSongChange
+                )
+                .accessibilityIdentifier("duo-classic-player")
+
+                Button(action: onClose) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 20, weight: .regular))
+                        .frame(width: 44, height: 44)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("设置")
+                .accessibilityIdentifier("duo-settings")
+                .position(x: proxy.size.width - 50, y: insets.trailing > 44 ? 164 : 56)
+            }
+        }
+        .foregroundStyle(.white)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct ClassicDuoPlayerView: View {
     let songs: [DemoSong]
     let nowPlaying: DemoSong
     let isPlaying: Bool
@@ -6444,13 +6467,18 @@ private struct FlexPlayerView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let layout = DuoPaneLayout(size: proxy.size, division: divisionFrame ?? DuoGeometry.division(in: proxy))
+            // A fully flat Duo reports no horizontal hinge. Keep portrait playback
+            // stacked instead of letting the fallback vertical division split it sideways.
+            let reportedDivision = divisionFrame ?? DuoGeometry.playerDivision(in: proxy)
+            let portraitDivision = CGRect(x: 0, y: proxy.size.height / 2 - 0.5,
+                                          width: proxy.size.width, height: 1)
+            let layout = DuoPaneLayout(size: proxy.size,
+                division: proxy.size.height > proxy.size.width ? portraitDivision : reportedDivision)
             ZStack(alignment: .topLeading) {
-                Color.black
-                if !layout.isBook {
+                nowPlaying.magicColor.ignoresSafeArea()
+                Group {
                     // A sampled-color surface continues beneath the queue. Only the
                     // upper pane contains artwork, fading into that same color.
-                    nowPlaying.magicColor.ignoresSafeArea()
                     SongArtworkLayer(song: nowPlaying)
                         .frame(
                             width: layout.player.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
@@ -6469,6 +6497,13 @@ private struct FlexPlayerView: View {
                                 .init(color: .clear, location: 1)
                             ], startPoint: .top, endPoint: .bottom)
                         }
+                        .mask {
+                            LinearGradient(stops: [
+                                .init(color: .white, location: 0),
+                                .init(color: .white, location: 0.70),
+                                .init(color: .clear, location: 1)
+                            ], startPoint: .leading, endPoint: .trailing)
+                        }
                         .offset(
                             x: layout.player.minX - proxy.safeAreaInsets.leading,
                             y: layout.player.minY - proxy.safeAreaInsets.top
@@ -6476,22 +6511,28 @@ private struct FlexPlayerView: View {
                         .allowsHitTesting(false)
                 }
                 player(isBook: layout.isBook)
+                    // The navigation controls occupy a separate trailing lane.
+                    .padding(.trailing, layout.isBook ? 0 : 72)
                     .frame(width: layout.player.width, height: layout.player.height)
                     .clipped()
                     .offset(x: layout.player.minX, y: layout.player.minY)
-                let queueBottomInset = layout.isBook ? CGFloat.zero : proxy.safeAreaInsets.bottom
+                // The queue viewport reaches the physical bottom in both Duo layouts;
+                // only the floating controls retain the safe-area clearance.
+                let queueBottomInset = proxy.safeAreaInsets.bottom
+                let queueWidth = layout.queue.width + (layout.isBook ? proxy.safeAreaInsets.trailing : 0)
                 queue(
-                    size: CGSize(width: layout.queue.width, height: layout.queue.height + queueBottomInset),
+                    size: CGSize(width: queueWidth, height: layout.queue.height + queueBottomInset),
                     isBook: layout.isBook,
-                    bottomInset: queueBottomInset
+                    bottomInset: queueBottomInset,
+                    headerTrailingInset: 72 + proxy.safeAreaInsets.trailing
                 )
-                    .frame(width: layout.queue.width, height: layout.queue.height + queueBottomInset)
+                    .frame(width: queueWidth, height: layout.queue.height + queueBottomInset)
                     .clipped()
                     .offset(x: layout.queue.minX, y: layout.queue.minY)
             }
 
         }
-        .background(.black)
+        .background(nowPlaying.magicColor.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .coordinateSpace(name: "contentRoot")
     }
@@ -6501,19 +6542,11 @@ private struct FlexPlayerView: View {
             FluidPlayerOverlay(
                 songs: songs.isEmpty ? [nowPlaying] : songs, nowPlaying: nowPlaying,
                 isPlaying: isPlaying, isContentVisible: scenePhase == .active,
-                isLandscape: !isBook, showsBackdrop: isBook, onClose: onClose, onSwipeDismiss: onClose,
+                isLandscape: !isBook, showsBackdrop: false, usesCardChrome: false, onClose: onClose, onSwipeDismiss: onClose,
                 onTogglePlayback: onTogglePlayback, onSongChange: onSongChange
             )
             .accessibilityIdentifier("flex-player-upper")
-            if !isBook {
-                Button(action: onClose) {
-                    Image(systemName: "xmark").font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white).frame(width: 44, height: 44)
-                        .background(.ultraThinMaterial, in: Circle())
-                }
-                .buttonStyle(.plain).padding(10)
-                .accessibilityLabel("退出悬停模式").accessibilityIdentifier("close-flex-player")
-            }
+
         }
     }
 
@@ -6535,55 +6568,40 @@ private struct FlexPlayerView: View {
         .accessibilityIdentifier("flex-song-\(song.id)")
     }
 
-    private func queue(size: CGSize, isBook: Bool, bottomInset: CGFloat) -> some View {
+    private func queue(size: CGSize, isBook: Bool, bottomInset: CGFloat, headerTrailingInset: CGFloat) -> some View {
         ZStack(alignment: .bottom) {
             if songs.isEmpty {
-                ContentUnavailableView("暂无播放队列", systemImage: "music.note.list", description: Text("返回首页，连接音乐并选择歌曲"))
+                ContentUnavailableView("暂无播放队列", systemImage: "music.note.list")
                     .foregroundStyle(.white)
             } else {
-                ScrollView(showsIndicators: false) {
+                Group {
                     if isBook {
-                        let side = max(1, (size.width - 5 * 8) / 4)
-                        HStack(alignment: .top, spacing: 8) {
-                            ForEach(0..<4, id: \.self) { column in
-                                LazyVStack(spacing: 8) {
-                                    ForEach(Array(songs.enumerated()).filter { $0.offset % 4 == column }, id: \.element.id) { item in
-                                        tile(item.element, side: side)
-                                    }
-                                }
-                                .padding(.top, column.isMultiple(of: 2) ? 0 : (side + 8) / 2)
-                            }
-                        }.padding(.horizontal, 8).padding(.top, 70)
+                        ClassicDuoFlowingQueue(songs: songs, active: scenePhase == .active, headerHeight: 112) { song, side in
+                            tile(song, side: side)
+                        }
+                        .frame(width: size.width, height: size.height)
                     } else {
-                        let metrics = DuoQueueMetrics(width: size.width)
-                        LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(0..<((songs.count + 5) / 6), id: \.self) { row in
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(Array(songs.dropFirst(row * 6).prefix(6))) { song in
-                                            tile(song, side: metrics.side)
-                                        }
-                                    }
-
-                                }
-                                .defaultScrollAnchor(row.isMultiple(of: 2) || songs.count - row * 6 < 6 ? .leading : .trailing)
-                                .frame(height: metrics.side)
-                            }
-                        }.padding(.top, 8)
+                        ClassicDuoFlowingQueue(songs: songs, active: scenePhase == .active, axis: .horizontal) { song, side in
+                            tile(song, side: side)
+                        }
+                        .frame(width: size.width, height: size.height)
                     }
-                    Color.clear.frame(height: 85 + bottomInset)
                 }
                 .accessibilityIdentifier("flex-player-queue")
                 if isBook {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(nowPlaying.title).font(.title2.bold()).lineLimit(2)
-                        Text(nowPlaying.artist).font(.subheadline).foregroundStyle(.secondary)
-                        Spacer()
+                    VStack(alignment: .leading, spacing: -6) {
+                        Text(nowPlaying.title)
+                            .font(.system(size: 32, weight: .bold))
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .frame(height: 44, alignment: .leading)
+                        Text(nowPlaying.artist)
+                            .font(.system(size: 20, weight: .regular))
+                            .foregroundStyle(.secondary).lineLimit(1)
+                            .frame(height: 44, alignment: .leading)
                     }
-                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(alignment: .top) {
-                        LinearGradient(colors: [.black, .black.opacity(0)], startPoint: .top, endPoint: .bottom).frame(height: 115)
-                    }
+                    .padding(.leading, 8).padding(.top, 18)
+                    .padding(.trailing, headerTrailingInset)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .allowsHitTesting(false)
                 }
                 BottomNavigationBar(
@@ -6594,7 +6612,102 @@ private struct FlexPlayerView: View {
                     onPrevious: { step(-1) }, onNext: { step(1) }, onMoodSeek: { step($0 < 0 ? -1 : 1) }
                 ).padding(.bottom, 12 + bottomInset)
             }
-        }.background(isBook ? Color(red: 0, green: 0.027, blue: 0.098) : .clear)
+        }.background(.clear)
+    }
+}
+
+
+
+/// Recycles only visible covers; a continuous phase prevents a jump at each loop.
+private struct ClassicDuoFlowingQueue<Tile: View>: View {
+    let songs: [DemoSong]
+    let active: Bool
+    var axis: Axis = .vertical
+    var headerHeight: CGFloat = 0
+    @ViewBuilder let tile: (DemoSong, CGFloat) -> Tile
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var distance: CGFloat = 0
+    @State private var manualOffset: CGFloat = 0
+    @State private var dragStart: CGFloat?
+    @State private var resumeAt = Date.distantPast
+    @Environment(\.playerEconomyMode) private var economyMode
+    private var canFlow: Bool { active && !reduceMotion && !economyMode && dragStart == nil }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let horizontal = axis == .horizontal
+            let side = horizontal ? DuoQueueMetrics(width: proxy.size.width).side : max(1, (proxy.size.width - 40) / 4)
+            let stride = side + 8
+            let lanes = horizontal ? max(1, Int(ceil(proxy.size.height / stride))) : 4
+            let slots = Int(ceil((horizontal ? proxy.size.width : proxy.size.height) / stride)) + 2
+            ZStack(alignment: .topLeading) {
+                ForEach(0..<lanes, id: \.self) { column in
+                    if column < songs.count {
+                        let trackCount = (songs.count - 1 - column) / lanes + 1
+                        let phase = distance * (column.isMultiple(of: 2) ? 1 : -0.82)
+                            + manualOffset + (column.isMultiple(of: 2) ? 0 : stride / 2)
+                        let first = Int(floor(-phase / stride))
+                        ForEach(0..<slots, id: \.self) { slot in
+                            let row = first + slot
+                            let index = ((row % trackCount) + trackCount) % trackCount
+                            tile(songs[column + index * lanes], side)
+                                .frame(width: side, height: side)
+                                .position(
+                                    x: horizontal ? CGFloat(row) * stride + phase + side / 2 : 8 + CGFloat(column) * stride + side / 2,
+                                    y: horizontal ? 8 + CGFloat(column) * stride + side / 2 : CGFloat(row) * stride + phase + side / 2)
+                        }
+                    }
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
+            .mask {
+                if horizontal {
+                    Rectangle()
+                } else if headerHeight > 0 {
+                    LinearGradient(stops: [
+                        .init(color: .white.opacity(0.14), location: 0),
+                        .init(color: .white.opacity(0.22), location: min(0.8, max(0, headerHeight - 24) / max(1, proxy.size.height))),
+                        .init(color: .white, location: min(1, (headerHeight + 40) / max(1, proxy.size.height))),
+                        .init(color: .white, location: 1)
+                    ], startPoint: .top, endPoint: .bottom)
+                } else {
+                LinearGradient(stops: [.init(color: .clear, location: 0),
+                                       .init(color: .white, location: min(0.2, 70 / max(1, proxy.size.height))),
+                                       .init(color: .white, location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                }
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(DragGesture(minimumDistance: horizontal ? 8 : 0)
+                .onChanged { value in
+                    if horizontal && abs(value.translation.width) <= abs(value.translation.height) { return }
+                    if dragStart == nil { dragStart = manualOffset }
+                    resumeAt = .distantFuture
+                    manualOffset = (dragStart ?? manualOffset) + (horizontal ? value.translation.width : value.translation.height)
+                }
+                .onEnded { _ in
+                    dragStart = nil
+                    resumeAt = Date().addingTimeInterval(3)
+                })
+            .accessibilityIdentifier(horizontal ? "duo-horizontal-queue" : "duo-flowing-queue")
+        }
+        .task(id: canFlow) {
+            guard canFlow else { return }
+            do {
+                let delay = resumeAt.timeIntervalSinceNow
+                if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+                let clock = ContinuousClock()
+                var lastTick = clock.now
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .milliseconds(50), tolerance: .milliseconds(8))
+                    let now = clock.now
+                    let delta = (now - lastTick).components
+                    distance -= CGFloat(min(0.1, Double(delta.seconds) + Double(delta.attoseconds) / 1e18)) * 11
+                    lastTick = now
+                }
+            } catch { return }
+        }
     }
 }
 
@@ -6610,17 +6723,27 @@ private struct FluidPlayerOverlay: View {
     let isContentVisible: Bool
     let isLandscape: Bool
     var showsBackdrop: Bool = true
+    var usesCardChrome: Bool = true
+    var usesExternalPresentation: Bool = false
     let onClose: () -> Void
     let onSwipeDismiss: () -> Void
     let onTogglePlayback: () -> Void
     let onSongChange: (DemoSong) -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @Environment(\.playerEconomyMode) private var economyMode
+    private var reduceMotion: Bool { accessibilityReduceMotion || economyMode }
+    private var hasCardLiquid: Bool { showsBackdrop && usesCardChrome && !isLandscape }
+    private var allowsSpatialMotion: Bool {
+        !accessibilityReduceMotion && (hasCardLiquid || (!economyMode && showsBackdrop))
+    }
     @Environment(\.scenePhase) private var scenePhase
     @State private var currentIndex = 0
     @State private var targetIndex: Int?
     @State private var transitionProgress: CGFloat = 0
     @State private var transitionDirection: CGFloat = 1
+    @State private var liquidSwipe: CardLiquidSwipe?
+    @State private var liquidSwipeMeter = CardLiquidSwipeMeter()
     @State private var dragOffset: CGFloat = 0
     @State private var verticalDragOffset: CGFloat = 0
     @State private var swipeAxis: SwipeAxis?
@@ -6630,12 +6753,15 @@ private struct FluidPlayerOverlay: View {
     @State private var playbackHandoffTask: Task<Void, Never>?
     @State private var spatialMotion = SpatialArtworkMotionObserver()
     @State private var isShareComposerPresented = false
-    @State private var thermalState = ProcessInfo.processInfo.thermalState
 
-    private var transitionDuration: Double { reduceMotion ? 0.22 : 0.56 }
+    private var transitionDuration: Double { reduceMotion ? 0.22 : (usesCardChrome ? 0.34 : 0.56) }
     private var visualsActive: Bool {
         scenePhase == .active && isContentVisible && !isShareComposerPresented
     }
+    private var playbackVisualsActive: Bool {
+        visualsActive && !isSwipeInteracting && !isTransitioning && !isSwipeDismissing
+    }
+
     var body: some View {
         let palette = PlayerPaletteCache.shared.palette(for: currentSong)
 
@@ -6645,59 +6771,66 @@ private struct FluidPlayerOverlay: View {
                 if showsBackdrop {
                 FluidPlayerBackdrop(
                     song: currentSong,
-                    isPlaying: isPlaying,
-                    isMotionEnabled: !isTransitioning && !isSwipeInteracting && visualsActive,
-                    detailMotionChannel: spatialMotion.detailChannel,
-                    isLandscape: isLandscape
+                    isLandscape: isLandscape,
+                    showsLiquid: usesCardChrome && !isLandscape
                 )
+                .equatable()
+                .environment(\.playerVisualsActive, playbackVisualsActive)
 
                 if let targetSong {
                     FluidPlayerBackdrop(
                         song: targetSong,
-                        isPlaying: isPlaying,
-                        isMotionEnabled: false,
-                        detailMotionChannel: spatialMotion.detailChannel,
-                        isLandscape: isLandscape
+                        isLandscape: isLandscape,
+                        showsLiquid: usesCardChrome && !isLandscape
                     )
-                        .mask {
-                            if reduceMotion {
-                                Rectangle()
-                                    .fill(.white.opacity(transitionProgress))
-                            } else {
-                                FluidSwipeMask(
-                                    size: proxy.size,
-                                    progress: transitionProgress,
-                                    direction: transitionDirection
-                                )
-                            }
-                        }
+                        .equatable()
+                        .environment(\.playerVisualsActive, false)
+                        .opacity(Double(transitionProgress))
                 }
 
+                }
+
+                if hasCardLiquid {
+                    let liquidSong = targetSong ?? currentSong
+                    let liquidPalette = PlayerPaletteCache.shared.palette(for: liquidSong)
+                    PlayerCardThinLiquid(tint: liquidSong.magicColor, highlight: liquidPalette.accent,
+                                         motionChannel: spatialMotion.detailChannel, swipe: liquidSwipe,
+                                         entryRipple: usesExternalPresentation && isContentVisible,
+                                         dragTilt: isSwipeInteracting && !isTransitioning && swipeAxis == .horizontal
+                                             ? Double(dragOffset) * 0.0019 : 0)
+                        .environment(\.playerVisualsActive, visualsActive && !isSwipeDismissing)
+                        .frame(width: proxy.size.width, height: proxy.size.height * 0.64)
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
 
                 FluidPlayerPage(
                     song: currentSong,
-                    isPlaying: isPlaying && visualsActive,
+                    isPlaying: isPlaying && playbackVisualsActive && !economyMode,
                     isLandscape: isLandscape,
                     showsBackdrop: showsBackdrop,
                     motionChannel: spatialMotion.detailChannel
                 )
-                .environment(\.playerVisualsActive, visualsActive)
+                .equatable()
+                .environment(\.playerVisualsActive, playbackVisualsActive)
                 .offset(x: currentPageOffset(width: proxy.size.width))
                 .opacity(Double(currentPageOpacity))
 
                 if let targetSong {
                     FluidPlayerPage(
                         song: targetSong,
-                        isPlaying: isPlaying && visualsActive,
+                        isPlaying: false,
                         isLandscape: isLandscape,
                         showsBackdrop: showsBackdrop,
                         motionChannel: spatialMotion.detailChannel
                     )
-                    .environment(\.playerVisualsActive, visualsActive)
+                    .equatable()
+                    .environment(\.playerVisualsActive, false)
                     .offset(x: targetPageOffset(width: proxy.size.width))
                     .opacity(Double(targetPageOpacity))
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
 
                 if !isPlaying {
@@ -6734,7 +6867,7 @@ private struct FluidPlayerOverlay: View {
                                 .font(.headline.weight(.bold))
                                 .foregroundStyle(palette.primaryText)
                                 .frame(width: 44, height: 44)
-                                .liquidGlassSurface(cornerRadius: 22, isInteractive: true)
+                                .background(.black.opacity(0.30), in: Circle())
                         }
                         .frame(width: 64, height: 64)
                         .contentShape(Rectangle())
@@ -6751,7 +6884,7 @@ private struct FluidPlayerOverlay: View {
                             .font(.headline.weight(.bold))
                             .foregroundStyle(palette.primaryText)
                             .frame(width: 44, height: 44)
-                            .liquidGlassSurface(cornerRadius: 22, isInteractive: true)
+                            .background(.black.opacity(0.30), in: Circle())
                     }
                     .frame(width: 64, height: 64)
                     .contentShape(Rectangle())
@@ -6765,63 +6898,21 @@ private struct FluidPlayerOverlay: View {
             .background(.clear)
             .contentShape(Rectangle())
         }
-        .clipShape(RoundedRectangle(cornerRadius: isLandscape ? 0 : 24, style: .continuous))
-        .background {
-            if isLandscape == false {
-                PlayerCardGlassAura(song: currentSong)
-            }
-        }
+        .clipShape(RoundedRectangle(cornerRadius: isLandscape || !showsBackdrop || !usesCardChrome ? 0 : 24, style: .continuous))
         .overlay {
-            if isLandscape == false {
-                PlayerCardMotionChrome(
-                    song: currentSong,
-                    motionChannel: spatialMotion.detailChannel,
-                    reduceMotion: reduceMotion
-                )
-                .allowsHitTesting(false)
-            }
-        }
-        .overlay {
-            if isLandscape == false {
-                RoundedRectangle(cornerRadius: 23, style: .continuous)
-                    .inset(by: 2.2)
-                    .stroke(.white.opacity(0.10), lineWidth: 0.8)
-                    .blur(radius: 0.25)
+            if !isLandscape && showsBackdrop && usesCardChrome {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(.white.opacity(0.26), lineWidth: 0.8)
                     .allowsHitTesting(false)
             }
         }
-        .modifier(PlayerConditionalCompositingGroup(isEnabled: isLandscape == false))
-        .modifier(
-            PlayerCardSpatialTransform(
-                motionChannel: spatialMotion.transformChannel,
-                reduceMotion: reduceMotion,
-                dragOffset: dragOffset,
-                transitionProgress: transitionProgress,
-                transitionDirection: transitionDirection,
-                isTransitioning: isTransitioning,
-                isEnabled: isLandscape == false
-            )
-        )
         .offset(x: dragOffset * 0.12)
         .offset(y: verticalDragOffset)
-        .opacity(isContentVisible ? verticalSwipeOpacity : 0)
-        .scaleEffect(isContentVisible ? 1 : 0.985)
-        .animation(.easeOut(duration: 0.18), value: isContentVisible)
-        .shadow(
-            color: palette.accent.opacity(isLandscape ? 0 : 0.08),
-            radius: 22,
-            x: 0,
-            y: 12
-        )
-        .shadow(
-            color: .black.opacity(isLandscape ? 0 : 0.48),
-            radius: 28,
-            x: 0,
-            y: 18
-        )
+        .opacity(usesExternalPresentation || isContentVisible ? verticalSwipeOpacity : 0)
+        .scaleEffect(usesExternalPresentation || isContentVisible ? 1 : 0.985)
+        .animation(usesExternalPresentation ? nil : .easeOut(duration: 0.18), value: isContentVisible)
         .onAppear {
-            thermalState = ProcessInfo.processInfo.thermalState
-            spatialMotion.updateThermalState(thermalState)
+            spatialMotion.updateThermalState(ProcessInfo.processInfo.thermalState)
             syncCurrentIndex()
             preloadNearbyArtwork()
             updateSpatialMotionActivity()
@@ -6834,11 +6925,13 @@ private struct FluidPlayerOverlay: View {
         .onDisappear {
             transitionTask?.cancel()
             playbackHandoffTask?.cancel()
+            liquidSwipe = nil
             isSwipeInteracting = false
             spatialMotion.stop()
         }
-        .onChange(of: reduceMotion) { _, isReduced in
-            updateSpatialMotionActivity()
+        .onChange(of: allowsSpatialMotion) { _, allowed in
+            if allowed { updateSpatialMotionActivity() }
+            else { spatialMotion.stop() }
         }
         .onChange(of: scenePhase) { _, phase in
             updateSpatialMotionActivity()
@@ -6850,8 +6943,7 @@ private struct FluidPlayerOverlay: View {
             updateSpatialMotionActivity()
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
-            thermalState = ProcessInfo.processInfo.thermalState
-            spatialMotion.updateThermalState(thermalState)
+            spatialMotion.updateThermalState(ProcessInfo.processInfo.thermalState)
         }
         .sheet(isPresented: $isShareComposerPresented) {
             NowPlayingShareSheet(song: currentSong)
@@ -6864,7 +6956,7 @@ private struct FluidPlayerOverlay: View {
     }
 
     private func updateSpatialMotionActivity() {
-        if visualsActive && !reduceMotion && !isSwipeInteracting && !isTransitioning && !isSwipeDismissing {
+        if playbackVisualsActive && allowsSpatialMotion {
             spatialMotion.start()
         } else {
             spatialMotion.pause()
@@ -6940,11 +7032,15 @@ private struct FluidPlayerOverlay: View {
                     return
                 }
                 if swipeAxis == .horizontal {
+                    liquidSwipeMeter.sample(x: Double(horizontal), at: value.time.timeIntervalSinceReferenceDate)
                     dragOffset = resistedDrag(horizontal)
                 }
             }
             .onEnded { value in
-                defer { swipeAxis = nil }
+                defer {
+                    swipeAxis = nil
+                    liquidSwipeMeter = CardLiquidSwipeMeter()
+                }
                 guard !isTransitioning, !isSwipeDismissing else { return }
                 guard let resolvedAxis = swipeAxis else {
                     resumeSwipeMotionIfNeeded()
@@ -7001,9 +7097,9 @@ private struct FluidPlayerOverlay: View {
 
         var didBeginTransition = false
         if translation < -threshold || predicted < -threshold * 1.45 {
-            didBeginTransition = beginTransition(step: 1)
+            didBeginTransition = beginTransition(step: 1, liquidStrength: liquidStrength(for: value, direction: -1))
         } else if translation > threshold || predicted > threshold * 1.45 {
-            didBeginTransition = beginTransition(step: -1)
+            didBeginTransition = beginTransition(step: -1, liquidStrength: liquidStrength(for: value, direction: 1))
         }
 
         withAnimation(.smooth(duration: 0.20, extraBounce: 0.0)) {
@@ -7014,13 +7110,22 @@ private struct FluidPlayerOverlay: View {
         }
     }
 
+    private func liquidStrength(for value: DragGesture.Value, direction: Double) -> Double {
+        liquidSwipeMeter.strength(
+            translation: Double(value.translation.width),
+            predicted: Double(value.predictedEndTranslation.width),
+            at: value.time.timeIntervalSinceReferenceDate,
+            direction: direction
+        )
+    }
+
     private func resumeSwipeMotionIfNeeded() {
         isSwipeInteracting = false
         updateSpatialMotionActivity()
     }
 
     @discardableResult
-    private func beginTransition(step: Int) -> Bool {
+    private func beginTransition(step: Int, liquidStrength: Double) -> Bool {
         guard !isTransitioning, songs.isEmpty == false else { return false }
         let nextIndex = currentIndex + step
         guard songs.indices.contains(nextIndex) else {
@@ -7033,6 +7138,9 @@ private struct FluidPlayerOverlay: View {
         playbackHandoffTask?.cancel()
         spatialMotion.pause()
         transitionDirection = step >= 0 ? 1 : -1
+        if hasCardLiquid && !accessibilityReduceMotion {
+            liquidSwipe = CardLiquidSwipe(fromLeft: step >= 0, strength: liquidStrength)
+        }
         targetIndex = nextIndex
         transitionProgress = 0
         UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.72)
@@ -7101,10 +7209,16 @@ private struct FluidPlayerOverlay: View {
 
     private func preloadNearbyArtwork() {
         guard songs.indices.contains(currentIndex) else { return }
-        let lower = max(0, currentIndex - 2)
-        let upper = min(songs.count - 1, currentIndex + 4)
+        let lower = max(0, currentIndex - 1)
+        let upper = min(songs.count - 1, currentIndex + 2)
         PlayerArtworkWarmupCache.shared.preload(songs: Array(songs[lower...upper]))
     }
+}
+
+private struct CardLiquidSwipe: Equatable {
+    let id = UUID()
+    let fromLeft: Bool
+    let strength: Double
 }
 
 private struct FluidSwipeMask: View {
@@ -7126,395 +7240,199 @@ private struct FluidSwipeMask: View {
     }
 }
 
-private struct PlayerConditionalCompositingGroup: ViewModifier {
-    let isEnabled: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isEnabled {
-            content.compositingGroup()
-        } else {
-            content
-        }
-    }
-}
-
-private struct PlayerCardSpatialTransform: ViewModifier {
-    let motionChannel: SpatialMotionChannel
-    let reduceMotion: Bool
-    let dragOffset: CGFloat
-    let transitionProgress: CGFloat
-    let transitionDirection: CGFloat
-    let isTransitioning: Bool
-    let isEnabled: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isEnabled {
-            content.modifier(
-                ActivePlayerCardSpatialTransform(
-                    motionChannel: motionChannel,
-                    reduceMotion: reduceMotion,
-                    dragOffset: dragOffset,
-                    transitionProgress: transitionProgress,
-                    transitionDirection: transitionDirection,
-                    isTransitioning: isTransitioning
-                )
-            )
-        } else {
-            content
-        }
-    }
-}
-
-private struct ActivePlayerCardSpatialTransform: ViewModifier {
-    @ObservedObject var motionChannel: SpatialMotionChannel
-    let reduceMotion: Bool
-    let dragOffset: CGFloat
-    let transitionProgress: CGFloat
-    let transitionDirection: CGFloat
-    let isTransitioning: Bool
-
-    func body(content: Content) -> some View {
-        let parallax = reduceMotion ? CGSize.zero : motionChannel.parallax
-        let motionAngle = Double(parallax.width) * 11
-        let normalizedDrag = max(-1, min(1, dragOffset / 110))
-        let dragAngle = reduceMotion ? 0 : -Double(normalizedDrag) * 8
-        let transitionArc = sin(Double(transitionProgress) * .pi)
-        let dragHandoff = dragAngle * Double(1 - transitionProgress)
-        let transitionAngle = isTransitioning
-            ? -Double(transitionDirection) * 7 * transitionArc
-            : 0
-        let flipAngle = reduceMotion ? 0 : motionAngle + dragHandoff + transitionAngle
-        let depthScale = reduceMotion || !isTransitioning
-            ? CGFloat(1)
-            : 1 - CGFloat(transitionArc) * 0.035
-
-        content
-            .rotation3DEffect(
-                .degrees(flipAngle),
-                axis: (x: 0, y: 1, z: 0),
-                anchor: .center,
-                perspective: 0.72
-            )
-            .scaleEffect(depthScale)
-    }
-}
-
-private struct PlayerCardMotionChrome: View {
+private struct FluidPlayerBackdrop: View, Equatable {
     let song: DemoSong
-    @ObservedObject var motionChannel: SpatialMotionChannel
-    let reduceMotion: Bool
-
-    var body: some View {
-        let parallax = reduceMotion ? CGSize.zero : motionChannel.parallax
-        let highlightAngle = Angle.degrees(Double(parallax.width * 28 + parallax.height * 16))
-        let palette = PlayerPaletteCache.shared.palette(for: song)
-
-        ZStack {
-            PlayerCardGlassSheen(song: song, highlightAngle: highlightAngle)
-
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(
-                    AngularGradient(
-                        colors: [
-                            .white.opacity(0.76),
-                            palette.accent.opacity(0.50),
-                            .white.opacity(0.10),
-                            .white.opacity(0.38),
-                            palette.accent.opacity(0.34),
-                            .white.opacity(0.76)
-                        ],
-                        center: .center,
-                        angle: highlightAngle
-                    ),
-                    lineWidth: 1.4
-                )
-                .padding(0.7)
-                .blendMode(.screen)
-        }
-    }
-}
-
-private struct PlayerCardDiffuseLight: View {
-    let song: DemoSong
-    let palette: PlayerImmersivePalette
-    let parallax: CGSize
-    let reduceMotion: Bool
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 12.0, paused: reduceMotion)) { timeline in
-            let time = timeline.date.timeIntervalSinceReferenceDate
-            let firstProgress = reduceMotion ? 0 : (sin(time * .pi / 6.4 - .pi / 2) + 1) / 2
-            let secondProgress = reduceMotion ? 0 : (sin(time * .pi / 7.2 - .pi / 2) + 1) / 2
-
-            GeometryReader { proxy in
-                let width = max(proxy.size.width, 1)
-                let height = max(proxy.size.height, 1)
-                let secondaryColor = song.colors.dropFirst().first ?? palette.accent
-
-                ZStack {
-                LinearGradient(
-                    stops: [
-                        .init(color: song.magicColor.opacity(0.12), location: 0.00),
-                        .init(color: palette.accent.opacity(0.075), location: 0.38),
-                        .init(color: secondaryColor.opacity(0.085), location: 0.68),
-                        .init(color: .clear, location: 1.00)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-
-                PlayerDiffuseTexture(
-                    size: CGSize(width: width * 1.16, height: height * 0.62),
-                    endRadius: width * 0.56,
-                    stops: [
-                        .init(color: .white.opacity(0.10), location: 0.00),
-                        .init(color: palette.primaryText.opacity(0.17), location: 0.16),
-                        .init(color: song.magicColor.opacity(0.22), location: 0.40),
-                        .init(color: secondaryColor.opacity(0.11), location: 0.69),
-                        .init(color: .clear, location: 1.00)
-                    ],
-                    blurRadius: 34
-                )
-                    .equatable()
-                    .position(
-                        x: width * 0.24 + parallax.width * 30,
-                        y: height * 0.36 + parallax.height * 22
-                    )
-                    .offset(
-                        x: width * (-0.05 + CGFloat(firstProgress) * 0.12),
-                        y: height * (-0.018 + CGFloat(firstProgress) * 0.043)
-                    )
-                    .scaleEffect(0.96 + CGFloat(firstProgress) * 0.10)
-
-                PlayerDiffuseTexture(
-                    size: CGSize(width: width * 0.94, height: height * 0.56),
-                    endRadius: width * 0.48,
-                    stops: [
-                        .init(color: secondaryColor.opacity(0.18), location: 0.00),
-                        .init(color: palette.accent.opacity(0.16), location: 0.34),
-                        .init(color: song.magicColor.opacity(0.075), location: 0.66),
-                        .init(color: .clear, location: 1.00)
-                    ],
-                    blurRadius: 40
-                )
-                    .equatable()
-                    .position(
-                        x: width * 0.78 - parallax.width * 25,
-                        y: height * 0.46 - parallax.height * 18
-                    )
-                    .offset(
-                        x: width * (0.05 - CGFloat(secondProgress) * 0.11),
-                        y: height * (0.025 - CGFloat(secondProgress) * 0.045)
-                    )
-                    .scaleEffect(1.05 - CGFloat(secondProgress) * 0.10)
-                }
-                .blendMode(.screen)
-                .mask {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.00),
-                            .init(color: .clear, location: 0.20),
-                            .init(color: .white.opacity(0.28), location: 0.30),
-                            .init(color: .white, location: 0.43),
-                            .init(color: .white, location: 0.58),
-                            .init(color: .white.opacity(0.62), location: 0.68),
-                            .init(color: .white.opacity(0.16), location: 0.78),
-                            .init(color: .clear, location: 0.88)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .allowsHitTesting(false)
-    }
-}
-
-private struct PlayerDiffuseTexture: View, Equatable {
-    let size: CGSize
-    let endRadius: CGFloat
-    let stops: [Gradient.Stop]
-    let blurRadius: CGFloat
-
-    var body: some View {
-        Ellipse()
-            .fill(
-                RadialGradient(
-                    stops: stops,
-                    center: .center,
-                    startRadius: 0,
-                    endRadius: endRadius
-                )
-            )
-            .frame(width: size.width, height: size.height)
-            .blur(radius: blurRadius)
-            .padding(blurRadius * 3)
-            .drawingGroup(opaque: false, colorMode: .nonLinear)
-    }
-}
-
-private struct MotionDrivenPlayerArtwork: View {
-    let song: DemoSong
-    @ObservedObject var motionChannel: SpatialMotionChannel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let parallax = reduceMotion ? CGSize.zero : motionChannel.parallax
-
-        SongArtworkLayer(song: song)
-            .scaleEffect(1.05)
-            .offset(x: parallax.width * 7, y: parallax.height * 5)
-            .saturation(1.13)
-            .contrast(1.075)
-            .brightness(0.008)
-            .clipped()
-            .mask {
-                LinearGradient(
-                    gradient: Gradient(stops: [
-                        .init(color: .white, location: 0.00),
-                        .init(color: .white, location: 0.62),
-                        .init(color: .white.opacity(0.82), location: 0.72),
-                        .init(color: .white.opacity(0.46), location: 0.86),
-                        .init(color: .white.opacity(0.16), location: 0.95),
-                        .init(color: .clear, location: 1.00)
-                    ]),
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-    }
-}
-
-private struct FluidPlayerBackdrop: View {
-    let song: DemoSong
-    let isPlaying: Bool
-    let isMotionEnabled: Bool
-    let detailMotionChannel: SpatialMotionChannel
     let isLandscape: Bool
+    let showsLiquid: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.song.hasSamePlaybackPresentation(as: rhs.song)
+            && lhs.isLandscape == rhs.isLandscape
+            && lhs.showsLiquid == rhs.showsLiquid
+    }
 
     var body: some View {
         let palette = PlayerPaletteCache.shared.palette(for: song)
 
         GeometryReader { proxy in
-            let artworkHeight = proxy.size.height * 0.70
-
             ZStack(alignment: .topLeading) {
-                MotionDrivenPlayerArtwork(song: song, motionChannel: detailMotionChannel)
-                    .frame(width: proxy.size.width, height: artworkHeight)
+                if showsLiquid {
+                    // Keep a little translucency without letting the home grid
+                    // dominate the card, even while artwork is loading.
+                    palette.backgroundTop.opacity(0.90)
+                }
+
+                SongArtworkLayer(song: song)
+                    .id(song.id)
+                    .frame(width: proxy.size.width, height: proxy.size.height * 0.72)
+                    .clipped()
                     .opacity(isLandscape ? 0.14 : 1)
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .white, location: 0),
+                            .init(color: .white, location: 0.62),
+                            .init(color: .clear, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                    }
 
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
+                LinearGradient(stops: [
+                    .init(color: .clear, location: 0.36),
+                    .init(color: palette.backgroundMiddle.opacity(0.30), location: 0.62),
+                    .init(color: palette.backgroundBottom.opacity(showsLiquid ? 0.64 : 0.92), location: 1)
+                ], startPoint: .top, endPoint: .bottom)
 
-                    Rectangle()
-                        .fill(.ultraThinMaterial)
-                        .overlay {
-                            Color.black
-                                .opacity(0.54)
-                        }
-                        .overlay {
-                            LinearGradient(
-                                stops: [
-                                    .init(color: song.magicColor.opacity(0.24), location: 0.00),
-                                    .init(color: palette.accent.opacity(0.17), location: 0.34),
-                                    .init(color: song.magicColor.opacity(0.12), location: 0.64),
-                                    .init(color: .black.opacity(0.10), location: 1.00)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        }
-                        .overlay {
-                            RadialGradient(
-                                colors: [
-                                    palette.accent.opacity(0.16),
-                                    song.magicColor.opacity(0.08),
-                                    .clear
-                                ],
-                                center: UnitPoint(x: 0.72, y: 0.20),
-                                startRadius: 0,
-                                endRadius: proxy.size.width * 0.78
-                            )
-                            .blendMode(.screen)
-                        }
-                        .overlay {
-                            LinearGradient(
-                                colors: [
-                                    .white.opacity(0.065),
-                                    palette.accent.opacity(0.16),
-                                    .white.opacity(0.050),
-                                    .black.opacity(0.04)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                            .blendMode(.screen)
-                        }
-                        .mask {
-                            LinearGradient(
-                                gradient: Gradient(stops: [
-                                    .init(color: .clear, location: 0.00),
-                                    .init(color: .white.opacity(0.10), location: 0.12),
-                                    .init(color: .white.opacity(0.38), location: 0.32),
-                                    .init(color: .white.opacity(0.72), location: 0.50),
-                                    .init(color: .white.opacity(0.94), location: 0.66),
-                                    .init(color: .white, location: 0.78),
-                                    .init(color: .white, location: 1.00)
-                                ]),
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        }
-                        .frame(height: proxy.size.height * 0.60)
-                }
-
-                PlayerCardDiffuseLight(
-                    song: song,
-                    palette: palette,
-                    parallax: .zero,
-                    reduceMotion: true
-                )
-
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.00),
-                            .init(color: .black.opacity(0.07), location: 0.22),
-                            .init(color: .black.opacity(0.16), location: 0.48),
-                            .init(color: .black.opacity(0.25), location: 0.72),
-                            .init(color: .black.opacity(0.31), location: 1.00)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: proxy.size.height * 0.45)
-                    .allowsHitTesting(false)
-                }
             }
             .clipped()
         }
     }
 }
 
-private struct MotionDrivenPlayerDiffuseLight: View {
-    let song: DemoSong
-    let palette: PlayerImmersivePalette
+@MainActor
+private final class CardLiquidDragInput {
+    var horizontal = 0.0
+}
+
+private struct PlayerCardThinLiquid: View {
+    let tint: Color
+    let highlight: Color
     @ObservedObject var motionChannel: SpatialMotionChannel
-    let isMotionEnabled: Bool
+    let swipe: CardLiquidSwipe?
+    let entryRipple: Bool
+    let dragTilt: Double
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.playerEconomyMode) private var economyMode
+    @Environment(\.playerVisualsActive) private var visualsActive
+    @State private var simulation = CardFluidSimulation()
+    @State private var isSloshing = false
+    @State private var dragInput = CardLiquidDragInput()
+
+    private var simulatesMotion: Bool {
+        scenePhase == .active && visualsActive && !reduceMotion
+    }
+
+    // Advance the same amount of simulated time per second while painting
+    // only half as often in economy mode.
+    private var stepsPerFrame: Int { economyMode ? 2 : 1 }
+
+    private var appliedTilt: CGSize {
+        CGSize(width: min(1, max(-1, motionChannel.parallax.width + CGFloat(dragTilt))),
+               height: motionChannel.parallax.height)
+    }
 
     var body: some View {
-        PlayerCardDiffuseLight(
-            song: song,
-            palette: palette,
-            parallax: isMotionEnabled ? motionChannel.parallax : .zero,
-            reduceMotion: !isMotionEnabled
-        )
+        ThinLiquidFilm(simulation: simulation, tint: tint, highlight: highlight)
+            .onChange(of: appliedTilt, initial: true) { _, tilt in
+                if simulatesMotion && !simulation.isSettled(at: Double(tilt.width), pitch: Double(tilt.height)) {
+                    isSloshing = true
+                }
+            }
+            .onChange(of: entryRipple) { _, settled in
+                guard simulatesMotion, settled else { return }
+                simulation.nudgeAfterCardEntry()
+                isSloshing = true
+            }
+            .onChange(of: swipe) { _, value in
+                guard simulatesMotion, let value else { return }
+                simulation.pushFromSwipe(fromLeft: value.fromLeft, strength: value.strength)
+                isSloshing = true
+            }
+            .onChange(of: simulatesMotion) { _, enabled in
+                if enabled {
+                    let tilt = appliedTilt
+                    isSloshing = !simulation.isSettled(at: Double(tilt.width), pitch: Double(tilt.height))
+                } else {
+                    isSloshing = false
+                }
+            }
+            .onChange(of: dragTilt, initial: true) { _, value in
+                dragInput.horizontal = value
+            }
+            .task(id: simulatesMotion && isSloshing ? stepsPerFrame : nil) { @MainActor in
+                guard simulatesMotion, isSloshing else { return }
+                while !Task.isCancelled {
+                    let sensor = motionChannel.parallax
+                    let tilt = CGSize(width: min(1, max(-1, sensor.width + CGFloat(dragInput.horizontal))),
+                                      height: sensor.height)
+                    var frame = simulation
+                    for _ in 0..<stepsPerFrame {
+                        frame.advance(tilt: Double(tilt.width), pitch: Double(tilt.height))
+                    }
+                    simulation = frame
+                    if frame.isSettled(at: Double(tilt.width), pitch: Double(tilt.height)) {
+                        isSloshing = false
+                        return
+                    }
+                    do { try await Task.sleep(for: .milliseconds(33 * stepsPerFrame), tolerance: .milliseconds(4)) }
+                    catch { return }
+                }
+            }
+    }
+}
+
+/// Shades only the small liquid region. The shader generates color directly;
+/// it never captures or reads pixels from the rest of the player.
+private struct ThinLiquidFilm: View {
+    let simulation: CardFluidSimulation
+    let tint: Color
+    let highlight: Color
+
+    var body: some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+            let pitch = CGFloat(simulation.depth.heights.last ?? 0)
+            let count = simulation.oil.heights.count
+            let surface = (0..<count).map { index -> Float in
+                let u = CGFloat(index) / CGFloat(count - 1)
+                let meniscus = 0.01875 * exp(-min(u, 1 - u) * 18)
+                let height = simulation.oil.renderedSurfaceHeight(at: index)
+                return Float(roundedLimit(projectedLevel(height, pitch: pitch) - meniscus))
+            }
+
+            Rectangle()
+                .fill(ShaderLibrary.thinLiquidMaterial(
+                    .float2(Float(size.width), Float(size.height)),
+                    .floatArray(surface),
+                    .color(tint),
+                    .color(highlight),
+                    .float(4.0 / 3.0)
+                ))
+                .overlay {
+                    if !simulation.splashes.isEmpty {
+                        Canvas { context, size in
+                            for drop in simulation.splashes {
+                                let r = CGFloat(drop.radius)
+                                let x = CGFloat(drop.x) * size.width
+                                let index = min(count - 1, max(0, Int((drop.x * Double(count - 1)).rounded())))
+                                let profileShift = simulation.oil.renderedSurfaceHeight(at: index)
+                                    - simulation.oil.surfaceHeight(at: index)
+                                let y = projectedLevel(drop.height + profileShift, pitch: pitch) * size.height
+                                let shape = Path(ellipseIn: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+                                context.fill(shape, with: .radialGradient(
+                                    Gradient(colors: [highlight.opacity(0.39), tint.opacity(0.32), tint.opacity(0.12)]),
+                                    center: CGPoint(x: x - r * 0.28, y: y - r * 0.34),
+                                    startRadius: 0, endRadius: r * 1.38
+                                ))
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    private func roundedLimit(_ y: CGFloat) -> CGFloat {
+        func easeToBound(_ distance: CGFloat) -> CGFloat {
+            let width: CGFloat = 0.065
+            guard distance < width else { return distance }
+            let t = max(0, distance / width)
+            return width * t * t * (2 - t)
+        }
+        let lower = 0.025 + easeToBound(y - 0.025)
+        return 0.94 - easeToBound(0.94 - lower)
+    }
+
+    private func projectedLevel(_ height: Double, pitch: CGFloat) -> CGFloat {
+        0.55 - CGFloat(height) * 0.60 - pitch * 0.27
     }
 }
 
@@ -7664,60 +7582,6 @@ private struct PlayerWaveCapsuleTexture: View, Equatable {
             .padding(blurRadius * scale * 3)
             .drawingGroup(opaque: false, colorMode: .nonLinear)
             .scaleEffect(1 / scale)
-    }
-}
-
-private struct PlayerCardGlassSheen: View {
-    let song: DemoSong
-    let highlightAngle: Angle
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-
-        ZStack {
-            shape
-                .inset(by: 1.2)
-                .stroke(
-                    AngularGradient(
-                        colors: [
-                            .white.opacity(0.72),
-                            .white.opacity(0.10),
-                            song.magicColor.opacity(0.46),
-                            .white.opacity(0.06),
-                            .white.opacity(0.38),
-                            .white.opacity(0.72)
-                        ],
-                        center: .center,
-                        angle: highlightAngle
-                    ),
-                    lineWidth: 1.1
-                )
-                .blendMode(.screen)
-
-            shape
-                .inset(by: 3.2)
-                .stroke(.white.opacity(0.075), lineWidth: 0.7)
-        }
-        .clipShape(shape)
-    }
-}
-
-private struct PlayerCardGlassAura: View {
-    let song: DemoSong
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 25, style: .continuous)
-                .stroke(.white.opacity(0.14), lineWidth: 3)
-                .blur(radius: 10)
-
-            RoundedRectangle(cornerRadius: 25, style: .continuous)
-                .stroke(song.magicColor.opacity(0.23), lineWidth: 9)
-                .blur(radius: 24)
-        }
-        .padding(-7)
-        .opacity(0.82)
-        .allowsHitTesting(false)
     }
 }
 
@@ -8066,15 +7930,12 @@ private final class SpatialMotionChannel: ObservableObject {
 
 @MainActor
 private final class SpatialArtworkMotionObserver {
-    let transformChannel = SpatialMotionChannel()
     let detailChannel = SpatialMotionChannel()
 
     private let manager = CMMotionManager()
     private var baseline: CMAcceleration?
     private var smoothed = CGSize.zero
-    private var lastTransformPublished = CGSize.zero
     private var lastDetailPublished = CGSize.zero
-    private var lastTransformPublishTime = Date.distantPast
     private var lastDetailPublishTime = Date.distantPast
     private var thermalState = ProcessInfo.processInfo.thermalState
 
@@ -8085,10 +7946,6 @@ private final class SpatialArtworkMotionObserver {
         case .critical: return 1.0 / 6.0
         @unknown default: return 1.0 / 10.0
         }
-    }
-
-    private var transformPublishInterval: TimeInterval {
-        motionUpdateInterval
     }
 
     private var detailPublishInterval: TimeInterval {
@@ -8116,7 +7973,6 @@ private final class SpatialArtworkMotionObserver {
                     width: max(-1, min(1, components[0])),
                     height: max(-1, min(1, components[1]))
                 )
-                transformChannel.parallax = testParallax
                 detailChannel.parallax = testParallax
                 return
             }
@@ -8124,7 +7980,7 @@ private final class SpatialArtworkMotionObserver {
 #endif
         guard manager.isDeviceMotionAvailable, manager.isDeviceMotionActive == false else { return }
         baseline = nil
-        smoothed = transformChannel.parallax
+        smoothed = detailChannel.parallax
         manager.deviceMotionUpdateInterval = motionUpdateInterval
         manager.startDeviceMotionUpdates(to: .main) { [weak self] deviceMotion, _ in
             guard let self, let gravity = deviceMotion?.gravity else { return }
@@ -8144,17 +8000,6 @@ private final class SpatialArtworkMotionObserver {
             )
 
             let now = Date()
-            let transformDelta = max(
-                abs(smoothed.width - lastTransformPublished.width),
-                abs(smoothed.height - lastTransformPublished.height)
-            )
-            if transformDelta >= 0.010,
-               now.timeIntervalSince(lastTransformPublishTime) >= transformPublishInterval {
-                lastTransformPublished = smoothed
-                lastTransformPublishTime = now
-                transformChannel.parallax = smoothed
-            }
-
             let detailDelta = max(
                 abs(smoothed.width - lastDetailPublished.width),
                 abs(smoothed.height - lastDetailPublished.height)
@@ -8177,11 +8022,8 @@ private final class SpatialArtworkMotionObserver {
         manager.stopDeviceMotionUpdates()
         baseline = nil
         smoothed = .zero
-        lastTransformPublished = .zero
         lastDetailPublished = .zero
-        lastTransformPublishTime = .distantPast
         lastDetailPublishTime = .distantPast
-        transformChannel.parallax = .zero
         detailChannel.parallax = .zero
     }
 }
@@ -8349,12 +8191,20 @@ private struct LandscapeMotionArtworkImage: View {
     }
 }
 
-private struct FluidPlayerPage: View {
+private struct FluidPlayerPage: View, Equatable {
     let song: DemoSong
     let isPlaying: Bool
     let isLandscape: Bool
     var showsBackdrop: Bool = true
     let motionChannel: SpatialMotionChannel
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.song.hasSamePlaybackPresentation(as: rhs.song)
+            && lhs.isPlaying == rhs.isPlaying
+            && lhs.isLandscape == rhs.isLandscape
+            && lhs.showsBackdrop == rhs.showsBackdrop
+            && lhs.motionChannel === rhs.motionChannel
+    }
 
     var body: some View {
         let palette = PlayerPaletteCache.shared.palette(for: song)
@@ -8461,36 +8311,50 @@ private struct FluidPlayerPage: View {
 }
 
 #if DEBUG
+struct CardSongSurgePreview: View {
+    @State private var selectedIndex = 0
+    @Environment(\.playerEconomyMode) private var economyMode
+    private let tracks = Array(DemoSong.library.prefix(2))
+
+    var body: some View {
+        FluidPlayerOverlay(
+            songs: tracks, nowPlaying: tracks[selectedIndex], isPlaying: true,
+            isContentVisible: true, isLandscape: false,
+            onClose: {}, onSwipeDismiss: {}, onTogglePlayback: {},
+            onSongChange: { song in
+                if let index = tracks.firstIndex(where: { $0.id == song.id }) { selectedIndex = index }
+            }
+        )
+        .environment(\.playerEconomyMode, economyMode || ProcessInfo.processInfo.arguments.contains("--card-surge-economy"))
+        .frame(maxWidth: 410)
+        .padding(18)
+        .background(Color(white: 0.06).ignoresSafeArea())
+    }
+}
+
 /// Local-only fixture: no music account or network required for layout/interaction QA.
 struct FlexPlayerPreview: View {
     @State private var selectedIndex = 0
     @State private var playing = true
     @State private var closed = false
-    private let tracks: [DemoSong] = (0..<20).map { index in
-        let color = [UIColor.systemTeal, .systemOrange, .systemIndigo, .systemPink, .systemBlue][index % 5]
-        let artwork = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 400)).image { context in
-            color.withAlphaComponent(0.6).setFill()
-            context.fill(CGRect(x: 0, y: 0, width: 400, height: 400))
-            UIColor.black.withAlphaComponent(0.3).setFill()
-            context.fill(CGRect(x: 0, y: 200, width: 400, height: 200))
-            UIColor.white.withAlphaComponent(0.8).setFill()
-            context.cgContext.fillEllipse(in: CGRect(x: 240, y: 50, width: 95, height: 95))
-            ("FLIP / \(index + 1)" as NSString).draw(at: CGPoint(x: 25, y: 320), withAttributes: [.font: UIFont.systemFont(ofSize: 38, weight: .bold), .foregroundColor: UIColor.white])
-        }
-        return DemoSong(id: 91000 + index, title: index == 0 ? "夜航" : "音乐 \(index + 1)", artist: "林间电台", colors: [Color(color), .black], artworkImage: artwork, lyricsText: "[00:00.00]月光落在湖面\n[00:10.00]晚风带我远航")
-    }
+    private let tracks = DemoSong.library
 
     var body: some View {
+        NavigationStack {
         if closed {
             Text("已退出悬停模式").accessibilityIdentifier("flex-preview-closed")
         } else {
+            GeometryReader { proxy in
             FlexPlayerView(
                 songs: ProcessInfo.processInfo.arguments.contains("--flex-empty") ? [] : tracks,
                 nowPlaying: tracks[selectedIndex], isPlaying: playing, isPlaybackLoading: false,
+                divisionFrame: ProcessInfo.processInfo.arguments.contains("--duo-interaction-test") ? CGRect(x: proxy.size.width / 2 - 4, y: 0, width: 8, height: proxy.size.height) : nil,
                 onClose: { closed = true },
                 onTogglePlayback: { playing.toggle() },
                 onSongChange: { song in selectedIndex = tracks.firstIndex(where: { $0.id == song.id })!; playing = true }
             )
+            }
+        }
         }
     }
 }
@@ -9869,6 +9733,7 @@ private struct RotatingPlayerArtwork: View {
 
 private struct FluidPlayerProgress: View {
     let song: DemoSong
+    var fixedTint: Color? = nil
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.playerVisualsActive) private var visualsActive
     @State private var elapsed: TimeInterval = 0
@@ -9884,9 +9749,9 @@ private struct FluidPlayerProgress: View {
             VStack(spacing: 8) {
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(palette.accent.opacity(0.22))
+                        Capsule().fill((fixedTint ?? palette.accent).opacity(0.22))
                         Capsule()
-                            .fill(palette.accent)
+                            .fill(fixedTint ?? palette.accent)
                             .frame(width: proxy.size.width * progress)
                     }
                 }
@@ -9898,7 +9763,7 @@ private struct FluidPlayerProgress: View {
                     Text(duration > 0 ? "-\(formatTime(max(0, duration - elapsed)))" : "--:--")
                 }
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(palette.secondaryText)
+                .foregroundStyle(fixedTint?.opacity(0.65) ?? palette.secondaryText)
             }
         .task(id: PlayerVisualRefreshID(songID: song.id, active: shouldRefresh)) {
             guard shouldRefresh else { return }
@@ -10846,32 +10711,28 @@ private final class PlayerArtworkWarmupCache {
     }
 
     func preload(songs: [DemoSong]) {
-        let targets = songs.compactMap { song -> (id: Int, image: UIImage)? in
-            let hasLocalArtwork = song.artworkImage != nil || song.mediaItem?.artwork != nil
-            guard hasLocalArtwork,
-                  artworkCache.object(forKey: NSNumber(value: song.id)) == nil,
-                  warmingIDs.contains(song.id) == false,
-                  let image = song.artworkImage
-                    ?? song.mediaItem?.artwork?.image(at: CGSize(width: 320, height: 320)) else { return nil }
-            return (song.id, image)
+        let pending = songs.filter { song in
+            guard song.artworkImage != nil || song.mediaItem != nil,
+                  artwork(for: song) == nil else { return false }
+            return warmingIDs.insert(song.id).inserted
         }
-        guard targets.isEmpty == false else { return }
-        targets.forEach { warmingIDs.insert($0.id) }
+        guard !pending.isEmpty else { return }
 
-        Task(priority: .utility) { @MainActor [weak self, targets] in
+        Task(priority: .utility) { @MainActor [weak self] in
             guard let self else { return }
-            let batchSize = 12
-            for batchStart in stride(from: 0, to: targets.count, by: batchSize) {
-                let batch = Array(targets[batchStart..<min(batchStart + batchSize, targets.count)])
-                for target in batch {
-                    guard Task.isCancelled == false else { break }
-                    if let image = await target.image.byPreparingForDisplay() {
-                        artworkCache.setObject(image, forKey: NSNumber(value: target.id))
-                        token(for: target.id).markUpdated()
-                    }
-                }
+            // Opening the card schedules artwork work; it must not extract
+            // several MediaPlayer images in the same UI update.
+            await Task.yield()
+            defer { pending.forEach { self.warmingIDs.remove($0.id) } }
+            for song in pending {
+                guard !Task.isCancelled else { return }
+                guard let source = song.artworkImage
+                    ?? song.mediaItem?.artwork?.image(at: CGSize(width: 320, height: 320)),
+                      let image = await source.byPreparingForDisplay() else { continue }
+                let key = NSNumber(value: song.id)
+                artworkCache.setObject(image, forKey: key)
+                token(for: song.id).markUpdated()
             }
-            targets.forEach { self.warmingIDs.remove($0.id) }
         }
     }
 }
@@ -10955,6 +10816,7 @@ private struct TopSettingsButton: View {
 
 private struct PlayerPill: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let song: DemoSong
     let isPlaying: Bool
     let isPlaybackLoading: Bool
@@ -10997,7 +10859,14 @@ private struct PlayerPill: View {
         artworkOffset * 0.55
     }
 
-    private var renderedSong: DemoSong { song }
+    private var renderedSong: DemoSong {
+        if let displayedSong, displayedSong.id != song.id { return displayedSong }
+        return song
+    }
+
+    private var allowsBarMotion: Bool {
+        !isPlayerCardVisible && scenePhase == .active && !reduceMotion
+    }
 
     var body: some View {
         ZStack {
@@ -11005,7 +10874,7 @@ private struct PlayerPill: View {
                 song: song,
                 isActive: isActive,
                 isPlaying: isPlaying,
-                isMotionEnabled: !isPlayerCardVisible && scenePhase == .active
+                isMotionEnabled: allowsBarMotion
             )
 
             HStack(spacing: 10) {
@@ -11014,7 +10883,7 @@ private struct PlayerPill: View {
                     incomingSong: incomingSong,
                     flipProgress: flipProgress,
                     flipDirection: flipDirection,
-                    isPlaying: isPlaying && !isPlayerCardVisible && scenePhase == .active,
+                    isPlaying: isPlaying && allowsBarMotion,
                     isPlaybackLoading: isPlaybackLoading,
                     swipeOffset: contentSwipeOffset,
                     dragFade: isTextVisible ? max(0.20, 1 - abs(boundedDragOffset) / 120) : 0
@@ -11129,11 +10998,15 @@ private struct PlayerPill: View {
             flipProgress = 0
         }
         .onChange(of: song.id) { _, _ in
-            contentFlipTask?.cancel()
-            contentFlipTask = nil
-            displayedSong = song
-            incomingSong = nil
-            flipProgress = 0
+            if allowsBarMotion {
+                runSongFlip(to: song)
+            } else {
+                contentFlipTask?.cancel()
+                contentFlipTask = nil
+                displayedSong = song
+                incomingSong = nil
+                flipProgress = 0
+            }
         }
         .onDisappear {
             pendingSwipeTask?.cancel()
@@ -11245,12 +11118,13 @@ private struct PlayerPill: View {
     }
 
     private func runSongFlip(to newSong: DemoSong) {
+        contentFlipTask?.cancel()
+        contentFlipTask = nil
         guard displayedSong?.id != newSong.id else {
             incomingSong = nil
             flipProgress = 0
             return
         }
-        contentFlipTask?.cancel()
         if displayedSong == nil {
             displayedSong = newSong
             return
@@ -11363,7 +11237,7 @@ private struct PlayerPillContentFace: View {
             PlayerPillArtworkThumb(song: song, isSpinning: isPlaying && isFlipping == false)
                 .opacity(max(0.24, Double(dragFade)))
 
-            PlayerPillSongText(song: song, isPlaying: isPlaying, isLoading: isPlaybackLoading)
+            PlayerPillSongText(song: song, isLoading: isPlaybackLoading)
                 .opacity(Double(dragFade))
         }
         .padding(.trailing, 2)
@@ -11383,7 +11257,7 @@ private struct PlayerPillArtworkThumb: View {
         ZStack {
             LinearGradient(colors: song.colors, startPoint: .topLeading, endPoint: .bottomTrailing)
 
-            SongArtworkLayer(song: song)
+            SongArtworkLayer(song: song).id(song.id)
         }
         .frame(width: 34, height: 34)
         .clipShape(Circle())
@@ -11647,6 +11521,7 @@ private struct PlayerPillOrbitingRimLight: View {
     let isPlaying: Bool
     let isActive: Bool
     let isMotionEnabled: Bool
+    @Environment(\.playerEconomyMode) private var economyMode
 #if DEBUG
     @Environment(\.playerRenderTestTime) private var testTime
     @Environment(\.playerAnimationReferenceEvaluation) private var referenceEvaluation
@@ -11657,7 +11532,7 @@ private struct PlayerPillOrbitingRimLight: View {
         let cachedPrimaryPhase = randomUnit(salt: 0.43)
         let cachedSecondaryPhase = randomUnit(salt: 1.91)
         let cachedPulsePhase = randomUnit(salt: 2.71)
-        TimelineView(.animation(minimumInterval: 1.0 / 12.0, paused: !isMotionEnabled)) { timeline in
+        TimelineView(.animation(minimumInterval: economyMode ? 1.0 / 6.0 : 1.0 / 12.0, paused: !isMotionEnabled)) { timeline in
 #if DEBUG
             let time = testTime ?? timeline.date.timeIntervalSinceReferenceDate
             let speed = referenceEvaluation ? 0.055 + song.rhythmEnergy * 0.025 : cachedSpeed
@@ -11851,6 +11726,7 @@ private struct PlayerPillRhythmLights: View {
     let song: DemoSong
     let isPlaying: Bool
     let isMotionEnabled: Bool
+    @Environment(\.playerEconomyMode) private var economyMode
 #if DEBUG
     @Environment(\.playerRenderTestTime) private var testTime
 #endif
@@ -11889,7 +11765,7 @@ private struct PlayerPillRhythmLights: View {
     var body: some View {
         TimelineView(
             .animation(
-                minimumInterval: 1.0 / 15.0,
+                minimumInterval: economyMode ? 1.0 / 6.0 : 1.0 / 15.0,
                 paused: !isMotionEnabled || !isPlaying
             )
         ) { timeline in
@@ -12192,21 +12068,20 @@ private struct PlayerPillPlaybackButtonIcon: View {
 
 private struct PlayerPillSongText: View {
     let song: DemoSong
-    let isPlaying: Bool
     let isLoading: Bool
 
     var body: some View {
         GeometryReader { proxy in
             ZStack(alignment: .leading) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isPlaying ? song.title : "FlipMusic")
+                    Text(song.title)
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.68)
 
-                    Text(isPlaying ? song.artist : "A simple way to listen music")
-                        .font(.system(size: isPlaying ? 12 : 11, weight: .medium))
+                    Text(song.artist)
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.white.opacity(0.82))
                         .lineLimit(1)
                         .minimumScaleFactor(0.58)
@@ -12228,7 +12103,6 @@ private struct PlayerPillSongText: View {
         }
         .frame(height: 53, alignment: .center)
         .animation(.easeInOut(duration: 0.18), value: isLoading)
-        .animation(.easeInOut(duration: 0.18), value: isPlaying)
     }
 }
 
@@ -13472,3 +13346,9 @@ private struct DuoQueueSheet: View {
         .preferredColorScheme(.dark)
     }
 }
+
+
+import SwiftUI
+import UIKit
+import MediaPlayer
+import Combine

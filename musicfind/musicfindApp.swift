@@ -16,17 +16,35 @@ struct musicfindApp: App {
         }
     }
 #endif
+    @State private var economyMode = Self.shouldReduceEffects
+
+    private static var shouldReduceEffects: Bool {
+        let device = ProcessInfo.processInfo
+        return device.isLowPowerModeEnabled || device.thermalState == .serious || device.thermalState == .critical
+    }
+
     var body: some Scene {
         WindowGroup {
+            Group {
 #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("--flex-preview") {
-                FlexPlayerPreview()
-            } else {
-                ContentView()
-            }
+                if ProcessInfo.processInfo.arguments.contains("--card-surge-test") {
+                    CardSongSurgePreview()
+                } else if ProcessInfo.processInfo.arguments.contains("--flex-preview") {
+                    FlexPlayerPreview()
+                } else {
+                    ContentView()
+                }
 #else
-            ContentView()
+                ContentView()
 #endif
+            }
+            .environment(\.playerEconomyMode, economyMode)
+            .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+                economyMode = Self.shouldReduceEffects
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+                economyMode = Self.shouldReduceEffects
+            }
         }
     }
 }

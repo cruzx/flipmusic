@@ -89,3 +89,69 @@ static float fluidFBM(float2 point) {
     mixedColor += half3(ridge * (0.025 + 0.035 * abs(motion.x)));
     return half4(mixedColor, max(albumColor.a, artistColor.a));
 }
+
+// This is a fill shader for the liquid rectangle, not a layer effect.
+// Sample the live surface once per column; no image texture is involved.
+static float thinLiquidLevel(device const float *levels, int count, float x) {
+    float sample = clamp(x, 0.0, 1.0) * float(count - 1);
+    int i = min(int(sample), count - 2);
+    float f = sample - float(i);
+    float a = levels[max(0, i - 1)];
+    float b = levels[i];
+    float c = levels[i + 1];
+    float d = levels[min(count - 1, i + 2)];
+    // Monotone cubic interpolation prevents artificial overshoot between
+    // columns; rounded crests remain between the actual simulation samples.
+    float ab = b - a;
+    float bc = c - b;
+    float cd = d - c;
+    float mb = ab * bc > 0.0 ? (2.0 * ab * bc) / (ab + bc) : 0.0;
+    float mc = bc * cd > 0.0 ? (2.0 * bc * cd) / (bc + cd) : 0.0;
+    return b + f * (mb + f * (3.0 * bc - 2.0 * mb - mc
+                          + f * (mb + mc - 2.0 * bc)));
+}
+
+[[ stitchable ]] half4 thinLiquidMaterial(
+    float2 position, float2 size,
+    device const float *levels, int count, half4 dye, half4 lightColor, float thicknessScale
+) {
+    if (count < 2) return half4(0.0);
+    float2 uv = position / max(size, float2(1.0));
+    float surface = thinLiquidLevel(levels, count, uv.x);
+    float depth = uv.y - surface;
+    if (depth <= 0.0) return half4(0.0);
+
+    // Use actual local thickness. A wall crest is clear at its own tip even
+    // when it rises well above the middle of the liquid.
+    float left = thinLiquidLevel(levels, count, uv.x - 0.021);
+    float right = thinLiquidLevel(levels, count, uv.x + 0.021);
+    float slope = (right - left) * (size.y / max(size.x, 1.0)) / 0.042;
+    float thickness = depth * thicknessScale * rsqrt(1.0 + slope * slope);
+    // Treat the first few pixels as the clear meniscus. The body builds up
+    // immediately below it instead of fading in through a wide, hazy band.
+    float pixelDepth = thicknessScale / max(size.y, 1.0);
+    float coverage = smoothstep(0.0, max(0.005, 1.35 * pixelDepth), thickness);
+    float absorption = (1.0 - exp(-thickness * 3.8)) * 0.58 * coverage;
+
+    float preferredSlope = (uv.x - 0.36) * 0.56;
+    float incidence = (slope - preferredSlope) * 5.4;
+    float reflected = exp(-incidence * incidence);
+    float curvature = min(0.65, abs(left + right - 2.0 * surface) * 36.0);
+    float glintX = (uv.x - clamp(0.40 - slope * 0.34, 0.22, 0.77)) / 0.21;
+    float glintY = (thickness - (0.021 + abs(slope) * 0.018)) / 0.024;
+    float light = 0.13 * reflected * exp(-glintX * glintX - glintY * glintY) * coverage;
+
+    // Weak contact light only on the wet, curved wall. No drawn outline.
+    float wall = 1.0 - smoothstep(0.0, 0.067, min(uv.x, 1.0 - uv.x));
+    light += 0.053 * wall * exp(-thickness * 18.0) * coverage
+             * clamp(abs(slope) * 2.4 + curvature, 0.0, 1.0);
+
+    float body = smoothstep(0.028, 0.56, thickness);
+    half3 shallowDye = mix(dye.rgb, lightColor.rgb, 0.10h);
+    half3 deepDye = mix(dye.rgb * 0.73h, dye.rgb, 0.31h);
+    half3 pigment = mix(shallowDye, deepDye, half(body));
+    half3 sheen = mix(lightColor.rgb, half3(1.0), 0.72h);
+    half a = half(absorption + (1.0 - absorption) * light);
+    half3 rgb = pigment * half(absorption * (1.0 - light)) + sheen * half(light);
+    return half4(rgb, a);
+}
