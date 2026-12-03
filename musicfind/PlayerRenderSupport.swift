@@ -61,6 +61,28 @@ struct DuoPaneLayout {
 }
 
 enum DuoGeometry {
+    // iPhone19,4 is the Duo model reported by this device runtime.
+    // A saved layout preference must never enable this on another iPhone/iPad.
+    static var isDuoDevice: Bool {
+#if targetEnvironment(simulator)
+        return ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] == "iPhone19,4"
+#else
+        var system = utsname()
+        uname(&system)
+        let identifier = withUnsafeBytes(of: &system.machine) { bytes in
+            String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return identifier == "iPhone19,4"
+#endif
+    }
+
+    static func playerDivision(in proxy: GeometryProxy) -> CGRect? {
+        if let region = division(in: proxy) { return region }
+        // Fully flat Duo no longer reserves a hinge region. Its inner display
+        // remains wider than 500 pt in both orientations; the cover is narrower.
+        guard isDuoDevice, min(proxy.size.width, proxy.size.height) > 500 else { return nil }
+        return CGRect(x: proxy.size.width / 2 - 6, y: 0, width: 12, height: proxy.size.height)
+    }
     static func division(in proxy: GeometryProxy) -> CGRect? {
         if #available(iOS 27.1, *) {
             return proxy.reservedRegions(kind: .division).compactMap {
@@ -140,3 +162,14 @@ extension EnvironmentValues {
     }
 }
 #endif
+
+private struct PlayerEconomyModeKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var playerEconomyMode: Bool {
+        get { self[PlayerEconomyModeKey.self] }
+        set { self[PlayerEconomyModeKey.self] = newValue }
+    }
+}

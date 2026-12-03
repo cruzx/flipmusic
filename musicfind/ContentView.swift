@@ -5,10 +5,12 @@
 //  Created by 项程锦 on 2026/6/30.
 //
 
+import SceneKit
 import SwiftUI
 import UIKit
 import CoreMotion
 import CoreImage
+import Vision
 import CoreML
 import Combine
 import MediaPlayer
@@ -19,18 +21,22 @@ import Photos
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.playerEconomyMode) private var economyMode
+    @Environment(\.accessibilityReduceMotion) private var reduceCardMotion
     @AppStorage("duoOuterLayoutEnabled") private var duoOuterLayoutEnabled = false
+    @AppStorage("homeEasterEggEnabled") private var homeEasterEggEnabled = true
     @State private var isDuoQueuePresented = false
+    @State private var showsPlaylistShelf = false
+    @State private var isSettingsPresented = false
+    @State private var openFlexAfterSettings = false
     @State private var activeTab: AppTab = .home
     @State private var isFlexPlayerPresented = false
-    @State private var dismissedAutomaticFold = false
     @State private var hasActiveFold = false
     @State private var nowPlaying = DemoSong.library[0]
     @StateObject private var musicConnector = MusicConnectionManager()
     @State private var isPlayerCardVisible = false
     @State private var isPlayerCardExpanded = false
     @State private var isPlayerCardContentVisible = false
-    @State private var isPlayerPillHiddenForExpansion = false
     @State private var isPlayerCardDismissing = false
     @State private var playerMorphProgress: CGFloat = 0
     @State private var playerPillFrame: CGRect = .zero
@@ -85,23 +91,17 @@ struct ContentView: View {
     private var settingsBackdropBlur: CGFloat {
         activeTab == .settings ? 16 : 0
     }
-    private var playerBackdropBlur: CGFloat {
-        isPlayerCardVisible ? 18 : 0
-    }
     private var loadingBackdropBlur: CGFloat {
         isInitialLibraryLoadingVisible ? 24 : 0
     }
     private var sceneBackdropBlur: CGFloat {
-        settingsBackdropBlur + playerBackdropBlur + loadingBackdropBlur
+        settingsBackdropBlur + (isPlayerCardVisible ? 0 : loadingBackdropBlur)
     }
     private var isPlaybackVisuallyActive: Bool {
         musicConnector.isPlaying || musicConnector.isPlaybackTransitioning
     }
     private var playerDisplaySong: DemoSong {
         musicConnector.currentSong ?? nowPlaying
-    }
-    private var nextPlayablePreviewSong: DemoSong? {
-        musicConnector.queuedNeighbor(for: playerDisplaySong, step: 1, fallbackSongs: songs)
     }
     private var playerPlaybackSongs: [DemoSong] {
         let activeQueue = uniquePlayerSongs(
@@ -127,9 +127,9 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
         GeometryReader { proxy in
-            let division = DuoGeometry.division(in: proxy)
-            let showsAutomaticFold = division != nil && !dismissedAutomaticFold && activeTab != .settings
+            let division = DuoGeometry.playerDivision(in: proxy)
             let isLandscape = proxy.size.width > proxy.size.height
+            let showsAutomaticFold = division != nil
             let usesDuoLayout = duoOuterLayoutEnabled && !isLandscape
             let duoRailWidth: CGFloat = 0
             let homeColumnCount = isLandscape ? 5 : 4
@@ -140,31 +140,23 @@ struct ContentView: View {
             Color(red: 0.0, green: 0.027, blue: 0.098)
                 .ignoresSafeArea()
 
-            if activeTab == .settings {
-                ProfilePage(connector: musicConnector, onShowFlexPlayer: {
-                    isFlexPlayerPresented = true
-                }) {
-                    withAnimation(.smooth(duration: 0.24, extraBounce: 0.0)) {
-                        activeTab = .home
-                    }
-                }
-                .transition(.opacity)
-                .zIndex(20)
-            } else {
+            if !showsAutomaticFold {
             ScrollView(showsIndicators: false) {
+                let showCoverGlow = isHomeSurfaceVisible && isPlaybackVisuallyActive
+                    && visibleHomeSongs.contains { $0.id == nowPlaying.id }
                 HStack(alignment: .top, spacing: spacing) {
                     ForEach(Array(0..<homeColumnCount), id: \.self) { column in
                         LazyVStack(spacing: spacing) {
                             ForEach(songSlotsForColumn(column, columnCount: homeColumnCount)) { slot in
                                 HomeInteractiveSongSquare(
-                                    frontSong: visibleHomeSongs[slot.id],
-                                    backSong: homePendingSongs.indices.contains(slot.id) ? homePendingSongs[slot.id] : visibleHomeSongs[slot.id],
+                                    frontSong: slot.song,
+                                    backSong: homePendingSongs.indices.contains(slot.id) ? homePendingSongs[slot.id] : slot.song,
                                     displayedSong: slot.song,
                                     isPlaying: slot.song.id == nowPlaying.id,
-                                    gravity: homeCoverGravity(for: slot, columnCount: homeColumnCount),
+                                    gravity: showCoverGlow ? homeCoverGravity(for: slot.song) : .zero,
                                     isFlipping: isHomeFlipping && homeFlippingIndices.contains(slot.id),
                                     isAppearing: homeAppearingFlipIndices.contains(slot.id),
-                                    isMotionPaused: isPlayerCardVisible || scenePhase != .active,
+                                    isMotionPaused: !isHomeSurfaceVisible || economyMode,
                                     flipGeneration: homeFlipGeneration,
                                     variation: homeFlipVariations[slot.id] ?? .zero,
                                     onTap: {
@@ -200,7 +192,6 @@ struct ContentView: View {
             )
             .blur(radius: sceneBackdropBlur, opaque: false)
             .scaleEffect(activeTab == .settings ? 0.985 : (isPlayerCardVisible ? 0.985 : 1))
-            .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: activeTab)
             .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: isPlayerCardVisible)
             .zIndex(0)
 
@@ -226,25 +217,28 @@ struct ContentView: View {
                         } else {
                             GreetingBadge(
                                 mood: currentTimeMood,
-                                isPaused: isPlayerCardVisible || scenePhase != .active
+                                isPaused: !isHomeSurfaceVisible || economyMode
                             )
                         }
                     }
                     Spacer()
                     if !usesDuoLayout {
                     HStack(spacing: 6) {
-                        if musicConnector.applePlaylistOptions.count > 1 {
-                            HomePlaylistPicker(
-                                selection: musicConnector.selectedApplePlaylistID,
-                                options: musicConnector.applePlaylistOptions,
-                                isLoading: musicConnector.isInitialLibraryLoading,
-                                onSelect: musicConnector.selectApplePlaylist
-                            )
+                        if !isInitialLibraryLoadingVisible && musicConnector.applePlaylistOptions.count > 1 {
+                            Button { showsPlaylistShelf = true } label: {
+                                Image(systemName: "music.note.list")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.90))
+                                    .frame(width: 56, height: 52)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("选择播放列表")
                         }
 
                         TopSettingsButton {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            activeTab = .settings
+                            presentSettings()
                         }
                     }
                     .opacity(chromeOpacity)
@@ -258,15 +252,15 @@ struct ContentView: View {
 
                 Spacer()
             }
-            .blur(radius: sceneBackdropBlur, opaque: false)
-            .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: activeTab)
+            .blur(radius: settingsBackdropBlur, opaque: false)
             .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: isPlayerCardVisible)
             .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: isLandscape)
-            .zIndex(6)
+            .zIndex(isInitialLibraryLoadingVisible && !isPlayerCardVisible ? 11 : 6)
 
             if isPlayerCardVisible {
                 ZStack {
-                    Color.black.opacity(0.42)
+                    // A scrim separates the card without re-blurring the live cover wall.
+                    Color.black.opacity(isPlayerCardExpanded ? 0.80 : 0)
                         .ignoresSafeArea()
 
                     GeometryReader { cardProxy in
@@ -282,6 +276,7 @@ struct ContentView: View {
                             isPlaying: musicConnector.isPlaying,
                             isContentVisible: isPlayerCardContentVisible,
                             isLandscape: playerIsLandscape,
+                            usesExternalPresentation: true,
                             onClose: hidePlayerCard,
                             onSwipeDismiss: completePlayerCardDismiss,
                             onTogglePlayback: toggleCurrentPlayback,
@@ -300,14 +295,19 @@ struct ContentView: View {
                             x: cardProxy.size.width / 2,
                             y: playerIsLandscape ? cardProxy.size.height / 2 : cardProxy.size.height * 0.46 + 30
                         )
+                        .offset(y: isPlayerCardExpanded || reduceCardMotion || playerIsLandscape
+                                ? 0 : cardProxy.size.height * 0.57)
+                        .opacity(isPlayerCardExpanded ? 1 : 0)
+                        .allowsHitTesting(isPlayerCardContentVisible)
+                        .accessibilityHidden(!isPlayerCardContentVisible)
                     }
                 }
                 .ignoresSafeArea()
-                .transition(.opacity)
+                .task { await runPlayerCardEntry() }
                 .zIndex(9)
             }
 
-            if isPlayerPillHiddenForExpansion == false {
+            if !isPlayerCardVisible {
                 VStack {
                     Spacer()
                     BottomNavigationBar(
@@ -315,7 +315,6 @@ struct ContentView: View {
                     nowPlaying: playerDisplaySong,
                     isPlaying: musicConnector.isPlaying,
                     isPlaybackLoading: musicConnector.isPlaybackTransitioning,
-                    nextSong: nextPlayablePreviewSong,
                     namespace: playerExpansionNamespace,
                     isPlayerCardVisible: isPlayerCardVisible,
                     isDropTargeted: false,
@@ -341,7 +340,6 @@ struct ContentView: View {
                 .offset(y: isPlayerCardVisible ? 36 : 0)
                 .allowsHitTesting(isPlayerCardVisible == false)
                 .accessibilityHidden(isPlayerCardVisible)
-                .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: activeTab)
                 .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: isPlayerCardVisible)
                 .zIndex(8)
             }
@@ -353,6 +351,23 @@ struct ContentView: View {
             }
 
             }
+
+        }
+        .overlayPreferenceValue(SnowPillAnchor.self) { anchor in
+            if homeEasterEggEnabled && isHomeSurfaceVisible, let anchor {
+                GeometryReader { snow in
+                    HomeSnowfall(economyMode: economyMode, bar: snow[anchor],
+                                 viewport: snow.size, songID: playerDisplaySong.id)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        .accessibilityHidden(showsPlaylistShelf)
+        .overlay {
+            if showsPlaylistShelf {
+                PlaylistRecordShelf(connector: musicConnector, onClose: { showsPlaylistShelf = false })
+            }
         }
         .accessibilityHidden(showsAutomaticFold)
         .allowsHitTesting(!showsAutomaticFold)
@@ -363,7 +378,8 @@ struct ContentView: View {
                     nowPlaying: playerDisplaySong,
                     isPlaying: musicConnector.isPlaying,
                     isPlaybackLoading: musicConnector.isPlaybackTransitioning,
-                    onClose: { dismissedAutomaticFold = true },
+                    divisionFrame: division,
+                    onClose: { presentSettings() },
                     onTogglePlayback: {
                         Task { await musicConnector.togglePlayback(for: playerDisplaySong, in: flexBrowseSongs) }
                     },
@@ -375,12 +391,9 @@ struct ContentView: View {
             }
 
         }
-        .onChange(of: dismissedAutomaticFold) { _, _ in updateIdleTimerState() }
         .onChange(of: division, initial: true) { _, frame in
             hasActiveFold = frame != nil
             if frame != nil { duoOuterLayoutEnabled = true }
-            if frame == nil { dismissedAutomaticFold = false }
-            updateIdleTimerState()
         }
         .toolbar {
             if usesDuoLayout && !showsAutomaticFold && !isPlayerCardVisible && activeTab == .home {
@@ -390,7 +403,7 @@ struct ContentView: View {
                         Label("播放队列", systemImage: "music.note.list")
                     }
                     .accessibilityIdentifier("duo-queue")
-                    Button { activeTab = .settings } label: {
+                    Button { presentSettings() } label: {
                         Label("我的音乐与设置", systemImage: "gearshape")
                     }
                     .accessibilityIdentifier("duo-settings")
@@ -400,6 +413,22 @@ struct ContentView: View {
         .toolbarColorScheme(.dark, for: .bottomBar)
         .toolbarBackground(.hidden, for: .navigationBar)
         .coordinateSpace(name: "contentRoot")
+        .sheet(isPresented: $isSettingsPresented, onDismiss: {
+            if openFlexAfterSettings {
+                openFlexAfterSettings = false
+                isFlexPlayerPresented = true
+            }
+        }) {
+            ProfilePage(connector: musicConnector, allowsSuitcase: division != nil, onShowFlexPlayer: {
+                openFlexAfterSettings = true
+                isSettingsPresented = false
+            }, onClose: { isSettingsPresented = false })
+            .presentationDetents([.large])
+            .presentationDragIndicator(.hidden)
+            .interactiveDismissDisabled()
+            .presentationContentInteraction(.scrolls)
+            .preferredColorScheme(.dark)
+        }
         .sheet(isPresented: $isDuoQueuePresented) {
             DuoQueueSheet(
                 songs: playerPlaybackSongs,
@@ -435,14 +464,21 @@ struct ContentView: View {
             musicConnector.startPlaybackSync()
             refreshAvailableHomeSongs()
             syncHomeSongsIfNeeded()
-            shakeObserver.start()
-            scheduleHomeIdleDrift()
-            updateIdleTimerState()
         }
         .onChange(of: scenePhase) { _, newPhase in
             musicConnector.handleScenePhase(newPhase)
-            updateIdleTimerState()
-            if isHomeSurfaceVisible {
+        }
+        .onChange(of: isHomeSurfaceVisible, initial: true) { _, visible in
+            if !visible {
+                if isHomeFlipping {
+                    resetHomeFlipState()
+                    isHomeLoadingMore = false
+                    isHomeAppendingMore = false
+                }
+            }
+        }
+        .onChange(of: isHomeSurfaceVisible && !economyMode, initial: true) { _, enabled in
+            if enabled {
                 shakeObserver.start()
                 scheduleHomeIdleDrift()
             } else {
@@ -457,40 +493,10 @@ struct ContentView: View {
             resetHomeFlipState()
             stopHomeDrift()
             shakeObserver.stop()
-            UIApplication.shared.isIdleTimerDisabled = false
         }
         .onReceive(musicConnector.$currentSong.compactMap { $0 }) { song in
             guard song.id != nowPlaying.id else { return }
             nowPlaying = song
-        }
-        .onChange(of: activeTab) { _, newValue in
-            if newValue == .home {
-                if isHomeSurfaceVisible { shakeObserver.start() }
-                scheduleHomeIdleDrift()
-            } else {
-                shakeObserver.stop()
-                stopHomeDrift()
-            }
-        }
-        .onChange(of: isPlayerCardVisible) { _, isVisible in
-            updateIdleTimerState()
-            if isVisible {
-                stopHomeDrift()
-                shakeObserver.stop()
-            } else if isHomeSurfaceVisible {
-                shakeObserver.start()
-                scheduleHomeIdleDrift()
-            }
-        }
-        .onChange(of: isFlexPlayerPresented) { _, isPresented in
-            updateIdleTimerState()
-            if isPresented {
-                shakeObserver.stop()
-                stopHomeDrift()
-            } else if isHomeSurfaceVisible {
-                shakeObserver.start()
-                scheduleHomeIdleDrift()
-            }
         }
         .onReceive(musicConnector.$songCacheRevision.dropFirst()) { _ in
             refreshAvailableHomeSongs()
@@ -513,15 +519,10 @@ struct ContentView: View {
                 isPlayerCardVisible = false
                 isPlayerCardExpanded = false
                 isPlayerCardContentVisible = false
-                isPlayerPillHiddenForExpansion = false
             }
         }
     }
 
-    }
-
-    private func updateIdleTimerState() {
-        UIApplication.shared.isIdleTimerDisabled = (isPlayerCardVisible || isFlexPlayerPresented || (hasActiveFold && !dismissedAutomaticFold)) && scenePhase == .active
     }
 
     private func playHomeSong(_ song: DemoSong) {
@@ -618,14 +619,8 @@ struct ContentView: View {
         return nil
     }
 
-    private func homeCoverGravity(for slot: HomeSongSlot, columnCount: Int) -> HomeCoverGravity {
-        guard musicConnector.isPlaying || musicConnector.isPlaybackTransitioning,
-              visibleHomeSongs.contains(where: { $0.id == nowPlaying.id }) else {
-            return .zero
-        }
-
-        let relation = coverRelationScore(slot.song, to: nowPlaying)
-        return HomeCoverGravity(offset: .zero, scale: 1, glow: relation)
+    private func homeCoverGravity(for song: DemoSong) -> HomeCoverGravity {
+        HomeCoverGravity(offset: .zero, scale: 1, glow: coverRelationScore(song, to: nowPlaying))
     }
 
     private func coverRelationScore(_ song: DemoSong, to target: DemoSong) -> CGFloat {
@@ -654,56 +649,52 @@ struct ContentView: View {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         playerCardPlaybackSongs = playerPlaybackSongs
         activeTab = .player
+        isPlayerCardExpanded = false
         isPlayerCardContentVisible = false
         isPlayerCardDismissing = false
-        isPlayerPillHiddenForExpansion = false
         isPlayerCardVisible = true
-        UIApplication.shared.isIdleTimerDisabled = true
-        ensureHomeHasEnoughSongsIfNeeded()
+    }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-            guard isPlayerCardVisible else { return }
-            withAnimation(.easeOut(duration: 0.16)) {
-                isPlayerCardContentVisible = true
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
-            guard isPlayerCardVisible, isPlayerCardDismissing == false else { return }
-            isPlayerPillHiddenForExpansion = true
-        }
+    @MainActor
+    private func runPlayerCardEntry() async {
+        do {
+            try await Task.sleep(for: .milliseconds(20))
+            guard isPlayerCardVisible, !isPlayerCardDismissing else { return }
+            let animation: Animation = reduceCardMotion
+                ? .easeOut(duration: 0.18)
+                : .interpolatingSpring(mass: 1, stiffness: 240, damping: 26, initialVelocity: 0)
+            withAnimation(animation) { isPlayerCardExpanded = true }
+            try await Task.sleep(for: .milliseconds(reduceCardMotion ? 180 : 360))
+            guard isPlayerCardVisible, !isPlayerCardDismissing else { return }
+            isPlayerCardContentVisible = true
+        } catch { return }
     }
 
     private func hidePlayerCard() {
-        guard isPlayerCardVisible else { return }
-        UIApplication.shared.isIdleTimerDisabled = false
-        isPlayerPillHiddenForExpansion = false
+        guard isPlayerCardVisible, !isPlayerCardDismissing else { return }
+        isPlayerCardDismissing = true
+        isPlayerCardContentVisible = false
+        withAnimation(.easeIn(duration: 0.22)) { isPlayerCardExpanded = false }
 
-        withAnimation(.easeOut(duration: 0.18)) {
-            isPlayerCardDismissing = true
-            isPlayerCardContentVisible = false
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            guard isPlayerCardDismissing else { return }
             completePlayerCardDismiss()
         }
     }
 
     private func completePlayerCardDismiss() {
         guard isPlayerCardVisible else { return }
-
-        UIApplication.shared.isIdleTimerDisabled = false
-
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             isPlayerCardVisible = false
+            isPlayerCardExpanded = false
             isPlayerCardContentVisible = false
             activeTab = .home
         }
-
         isPlayerCardDismissing = false
-        isPlayerPillHiddenForExpansion = false
         playerCardPlaybackSongs = []
+        ensureHomeHasEnoughSongsIfNeeded()
     }
 
     private func songsForColumn(_ column: Int, columnCount: Int = 4) -> [DemoSong] {
@@ -713,13 +704,14 @@ struct ContentView: View {
     }
 
     private func songSlotsForColumn(_ column: Int, columnCount: Int = 4) -> [HomeSongSlot] {
-        visibleHomeSongs.indices.compactMap { index in
+        let gridSongs = visibleHomeSongs
+        return gridSongs.indices.compactMap { index in
             guard index % columnCount == column else { return nil }
             return HomeSongSlot(
                 id: index,
                 row: index / columnCount,
                 column: column,
-                song: displayedHomeSong(at: index)
+                song: gridSongs[index]
             )
         }
     }
@@ -898,7 +890,7 @@ struct ContentView: View {
     }
 
     private func loadMoreHomeSongsIfNeeded(_ slot: HomeSongSlot) {
-        guard activeTab != .settings else { return }
+        guard activeTab == .home else { return }
         guard isHomeLoadingMore == false else { return }
         if visibleHomeSongs.count < 24 {
             ensureHomeHasEnoughSongsIfNeeded()
@@ -936,7 +928,7 @@ struct ContentView: View {
     }
 
     private func ensureHomeHasEnoughSongsIfNeeded(targetCount: Int = 96) {
-        guard activeTab != .settings else { return }
+        guard activeTab == .home else { return }
         guard isHomeLoadingMore == false else { return }
         guard visibleHomeSongs.filter({ $0.isHomeSurfacePlayable && $0.isPlaceholder == false }).count < targetCount else { return }
 
@@ -966,7 +958,7 @@ struct ContentView: View {
             var page = startPage
             var attempts = 0
             while !Task.isCancelled,
-                  activeTab != .settings,
+                  activeTab == .home,
                   visibleHomeSongs.filter({ $0.isHomeSurfacePlayable && $0.isPlaceholder == false }).count < targetCount,
                   attempts < 4 {
                 let additions = await musicConnector.loadMoreDiscoverySongs(page: page)
@@ -998,6 +990,11 @@ struct ContentView: View {
 
     @discardableResult
     private func appendHomeSongsWithFlip(_ additions: [DemoSong]) -> Int {
+        guard isHomeSurfaceVisible else {
+            isHomeLoadingMore = false
+            isHomeAppendingMore = false
+            return appendHomeSongsWithoutFlip(additions)
+        }
         guard additions.isEmpty == false else { return 0 }
         let additions = Array(additions.prefix(72))
         let currentHasOnlyLoadingCards = homeSongs.contains {
@@ -1123,7 +1120,7 @@ struct ContentView: View {
             for item in timeline.sorted(by: { $0.startMs < $1.startMs }) {
                 try? await Task.sleep(for: .milliseconds(max(0, item.startMs - lastStart)))
                 lastStart = item.startMs
-                guard !Task.isCancelled, isHomeFlipping, homeFlipGeneration == generation else { return }
+                guard !Task.isCancelled, isHomeSurfaceVisible, isHomeFlipping, homeFlipGeneration == generation else { return }
                 generator.impactOccurred(intensity: 0.52)
             }
 
@@ -1519,7 +1516,7 @@ struct ContentView: View {
     }
 
     private func registerHomeInteraction(resetDrift: Bool = true) {
-        guard isHomeSurfaceVisible else { return }
+        guard isHomeSurfaceVisible, !economyMode else { return }
         scheduleHomeIdleDrift(resetDrift: resetDrift)
     }
 
@@ -1534,14 +1531,10 @@ struct ContentView: View {
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled else { return }
             guard isHomeSurfaceVisible else { return }
-            var target: CGFloat = 1
-            while !Task.isCancelled, isHomeSurfaceVisible {
-                withAnimation(.easeInOut(duration: 9)) {
-                    homeDriftAmount = target
-                }
-                target *= -1
-                try? await Task.sleep(for: .seconds(9))
-            }
+            withAnimation(.easeInOut(duration: 9)) { homeDriftAmount = 1 }
+            try? await Task.sleep(for: .seconds(9))
+            guard !Task.isCancelled, isHomeSurfaceVisible else { return }
+            withAnimation(.easeInOut(duration: 9)) { homeDriftAmount = 0 }
         }
     }
 
@@ -1558,8 +1551,12 @@ struct ContentView: View {
         return column.isMultiple(of: 2) ? -distance : distance
     }
 
+    private func presentSettings() {
+        isSettingsPresented = true
+    }
+
     private var isHomeSurfaceVisible: Bool {
-        scenePhase == .active && activeTab != .settings && !isPlayerCardVisible && !isFlexPlayerPresented && !(hasActiveFold && !dismissedAutomaticFold)
+        scenePhase == .active && activeTab == .home && !isPlayerCardVisible && !isFlexPlayerPresented && !isSettingsPresented && !showsPlaylistShelf && !hasActiveFold
     }
 
     private func topOffset(for column: Int) -> CGFloat {
@@ -1782,11 +1779,11 @@ private struct GreetingBadge: View {
             let float = sin(phase * 1.6)
 
             HStack(alignment: .top, spacing: 8) {
-                Text(mood.emoji)
-                    .font(.system(size: 27, weight: .bold))
+                Text("🎄")
+                    .font(.system(size: 31, weight: .bold))
                     .scaleEffect(1 + float * 0.035)
                     .rotationEffect(.degrees(float * 3.5))
-                    .offset(y: -2 + float * 2)
+                    .offset(y: 2 + float * 2)
 
                 Text(mood.greeting)
                     .font(.system(size: 34, weight: .black))
@@ -1849,45 +1846,1064 @@ private struct HeaderNowPlayingBadge: View {
     }
 }
 
-private struct HomePlaylistPicker: View {
-    let selection: String
-    let options: [MusicPlaylistOption]
-    let isLoading: Bool
-    let onSelect: (String) -> Void
+private struct PlaylistRecordShelf: View {
+    @ObservedObject var connector: MusicConnectionManager
+    let onClose: () -> Void
+    @State private var selection: String?
 
-    private var selectedOption: MusicPlaylistOption? {
-        options.first(where: { $0.id == selection })
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var flight: PlaylistFlight?
+
+    @State private var browsingPosition: CGFloat?
+    @State private var opening: CGFloat = 1
+    @State private var touchDown = false
+    @State private var releasedAt: ContinuousClock.Instant?
+    @State private var openingAtDragStart: CGFloat = 0
+    @State private var motionTask: Task<Void, Never>?
+
+    @State private var displayedRecordID: String?
+    @State private var closeTarget: CGFloat = 1
+    @State private var closingTask: Task<Void, Never>?
+
+    private func retract(toward target: CGFloat) {
+        closeTarget = min(closeTarget, target)
+        guard closingTask == nil, opening > closeTarget else { return }
+        closingTask = Task { @MainActor in
+            let clock = ContinuousClock()
+            var previous = clock.now
+            while !Task.isCancelled && opening > closeTarget {
+                let now = clock.now
+                let delta = previous.duration(to: now).components
+                previous = now
+                let dt = min(0.033, Double(delta.seconds) + Double(delta.attoseconds) / 1e18)
+                let remaining = opening - closeTarget
+                let speed = min(3.4, max(0.45, remaining * 12))
+                opening = reduceMotion ? closeTarget : max(closeTarget, opening - speed * dt)
+                if opening <= closeTarget { break }
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            }
+            if !Task.isCancelled { closingTask = nil }
+        }
+    }
+
+    @MainActor
+    private func animateRack(seconds: Double, frame: (CGFloat) -> Void) async -> Bool {
+        let clock = ContinuousClock()
+        let start = clock.now
+        while !Task.isCancelled {
+            let elapsed = start.duration(to: clock.now).components
+            let time = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            let t = reduceMotion ? 1 : min(1, time / seconds)
+            // Ease into and out of the shared sleeve and rack movement.
+            let progress = (1 - cos(.pi * t)) / 2
+            frame(CGFloat(progress))
+            if t >= 1 { return true }
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return false }
+        }
+        return false
+    }
+
+    private func finishBrowsing(_ id: String) {
+        motionTask?.cancel()
+        if displayedRecordID == nil { displayedRecordID = selection ?? id }
+        if displayedRecordID != id { retract(toward: 0) }
+        selection = id
+        browsingPosition = nil
+        guard !touchDown else { return }
+        motionTask = Task { @MainActor in
+            let deadline = (releasedAt ?? ContinuousClock.now).advanced(by: .milliseconds(100))
+            do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+            if displayedRecordID != id { await closingTask?.value }
+            guard !touchDown, !Task.isCancelled else { return }
+            closingTask?.cancel()
+            closingTask = nil
+            displayedRecordID = id
+            let initial = opening
+            _ = await animateRack(seconds: 0.60) { progress in
+                opening = initial + (1 - initial) * progress
+            }
+        }
+    }
+
+    init(connector: MusicConnectionManager, initialSelection: String? = nil, onClose: @escaping () -> Void) {
+        self.connector = connector
+        self.onClose = onClose
+        _selection = State(initialValue: initialSelection ?? connector.playingPlaylistShelfID)
     }
 
     var body: some View {
-        Menu {
-            ForEach(options) { option in
-                Button {
-                    onSelect(option.id)
-                } label: {
-                    Label(
-                        option.displayTitle,
-                        systemImage: option.id == selection ? "checkmark" : "music.note.list"
-                    )
+        GeometryReader { proxy in
+            let step: CGFloat = 40
+            let options = connector.applePlaylistOptions
+            let index = options.firstIndex { $0.id == selection } ?? 0
+            let selected = options.indices.contains(index) ? options[index] : nil
+            let position = browsingPosition ?? CGFloat(index)
+            let focus = min(max(0, options.count - 1), max(0, Int(position.rounded())))
+            ZStack(alignment: .topTrailing) {
+                Rectangle()
+                    .fill(.regularMaterial)
+                    .overlay(Color.black.opacity(flight == nil ? 0.14 : 0.76))
+                    .mask {
+                        if let flight, !reduceMotion {
+                            TimelineView(.animation) { tick in
+                                GeometryReader { mask in
+                                    Rectangle().fill(ShaderLibrary.playlistFog(
+                                        .float2(mask.size), .float(tick.date.timeIntervalSince(flight.start))))
+                                }
+                            }
+                            .transition(.identity)
+                        } else {
+                            Color.white.transition(.identity)
+                        }
+                    }
+                    .ignoresSafeArea()
+                ZStack(alignment: .bottom) {
+                    GeometryReader { stage in
+                        RecordRackScene(options: options, position: position, openIndex: options.firstIndex { $0.id == displayedRecordID } ?? index, opening: opening, confirmedID: reduceMotion ? nil : flight?.id, viewport: stage.size,
+                                        reduceMotion: reduceMotion, artwork: connector.playlistArt)
+                        .frame(width: stage.size.width, height: stage.size.height)
+                        .contentShape(Rectangle())
+                        .clipped()
+                        .overlay {
+                            RackScrollInput(count: options.count, step: step, viewport: stage.size, index: index, onContact: { down in
+                                touchDown = down
+                                if down { motionTask?.cancel() } else { releasedAt = .now }
+                            }, onBegin: {
+                                motionTask?.cancel()
+                                closeTarget = opening
+                                openingAtDragStart = opening
+                            }, onMove: { next in
+                                let travel = min(1, abs(next - CGFloat(index)))
+                                let closeProgress = pow(travel, 1.3)
+                                let eased = closeProgress * closeProgress * (3 - 2 * closeProgress)
+                                retract(toward: openingAtDragStart * (1 - eased))
+                                browsingPosition = next
+                            }, onStop: { target in
+                                if options.indices.contains(target) { finishBrowsing(options[target].id) }
+                            })
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityIdentifier("playlist-record-rack")
+                        .accessibilityLabel("黑胶唱片架")
+                        .accessibilityValue(selected?.displayTitle ?? "")
+                        .accessibilityAdjustableAction { direction in
+                            let target = index + (direction == .increment ? 1 : -1)
+                            if options.indices.contains(target) { finishBrowsing(options[target].id) }
+                        }
+                    }
+                    HStack(alignment: .top, spacing: 20 / displayScale) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(options.indices.contains(focus) ? options[focus].title : "播放列表")
+                                .font(.title2.bold())
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("\(options.indices.contains(focus) ? options[focus].count : 0) 首歌曲")
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.76))
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .allowsHitTesting(false)
+                        Button("确认") {
+                            guard let selected, flight == nil else { return }
+                            withAnimation(.easeOut(duration: reduceMotion ? 0.12 : 0.24)) {
+                                flight = PlaylistFlight(id: selected.id)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                        .tint(.white)
+                        .foregroundStyle(.black)
+                        .disabled((selected?.count ?? 0) == 0 || browsingPosition != nil)
+                        .fixedSize()
+                    }
+                    .opacity(flight == nil ? 1 : 0)
+                    .padding(.horizontal, 22)
+                    .padding(.bottom, 16)
+                    .padding(.top, 42)
+                    .background {
+                        Rectangle()
+                            .fill(.thinMaterial)
+                            .overlay(Color.black.opacity(0.23))
+                            .mask(LinearGradient(stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black.opacity(0.88), location: 0.32),
+                                .init(color: .black, location: 0.7)
+                            ], startPoint: .top, endPoint: .bottom))
+                            .opacity(flight == nil ? 1 : 0)
+                            .ignoresSafeArea(edges: .bottom)
+                            .allowsHitTesting(false)
+                    }
                 }
-            }
-        } label: {
-            ZStack {
-                Image(systemName: "music.note.list")
-                if isLoading {
-                    ProgressView()
-                        .controlSize(.mini)
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(.thickMaterial)
+                        .overlay(Color.black.opacity(0.23))
+                        .mask(LinearGradient(stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black, location: 0.48),
+                            .init(color: .black.opacity(0.78), location: 0.72),
+                            .init(color: .clear, location: 1)
+                        ], startPoint: .top, endPoint: .bottom))
+                        .frame(height: min(200, proxy.size.height * 0.26))
+                        .opacity(flight == nil ? 1 : 0)
+                        .ignoresSafeArea(edges: .top)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
+                .opacity(flight == nil || !reduceMotion ? 1 : 0)
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill").font(.title).padding()
+                }
+                .opacity(flight == nil ? 1 : 0)
+                .accessibilityLabel("关闭播放列表")
             }
-            .foregroundStyle(.white.opacity(0.90))
-            .font(.system(size: 18, weight: .semibold))
-            .frame(width: 40, height: 40)
+            .foregroundStyle(.white)
+            .allowsHitTesting(flight == nil)
+            .onDisappear {
+                motionTask?.cancel()
+                closingTask?.cancel()
+            }
+            .task(id: flight?.id) {
+                guard let flight else { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(reduceMotion ? 140 : 2390))
+                } catch { return }
+                onClose()
+                connector.playHomePlaylist(flight.id)
+            }
+            .environment(\.colorScheme, .dark)
+            .accessibilityAddTraits(.isModal)
         }
-        .buttonStyle(.plain)
-        .disabled(isLoading)
-        .accessibilityLabel(selectedOption?.displayTitle ?? "选择首页播放列表")
     }
 }
+
+private struct SnowPillAnchor: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
+private struct HomeSnowfall: View {
+    let economyMode: Bool
+    let bar: CGRect
+    let viewport: CGSize
+    let songID: Int
+    @State private var resetTime: CGFloat = 0
+    @State private var falls: [Fall] = []
+    private struct Surface: Equatable {
+        let id: Int
+        let frame: CGRect
+    }
+    private struct Fall {
+        let time: CGFloat
+        let frame: CGRect
+        let heights: [CGFloat]
+    }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var start = Date()
+
+    private struct Flake {
+        let x = CGFloat.random(in: 0..<1)
+        let y = CGFloat.random(in: 0..<1)
+        let depth = CGFloat.random(in: 0...1)
+        let phase = CGFloat.random(in: 0..<(2 * .pi))
+    }
+
+    private static let flakes = (0..<62).map { _ in Flake() }
+
+    private func snowHeights(on bar: CGRect, at time: CGFloat) -> [CGFloat] {
+        let ledge = bar.insetBy(dx: min(27, bar.height / 2), dy: 0)
+        var bins = Array(repeating: CGFloat.zero, count: 64)
+        guard ledge.width > 0, viewport.height > 0 else { return bins }
+        for flake in Self.flakes {
+            let radius = 0.85 + 1.65 * flake.depth
+            let span = viewport.height + 2 * radius
+            let speed = 18 + 38 * flake.depth
+            let period = span / speed
+            let first = (bar.minY - flake.y * span) / speed
+            let low = max(0, Int(ceil((resetTime - first) / period)))
+            let high = min(low + 4, Int(floor((time - first) / period)))
+            guard high >= low else { continue }
+            for n in low...high {
+                let hit = first + CGFloat(n) * period
+                let x = flake.x * viewport.width + sin(hit * 0.55 + flake.phase) * (5 + 9 * flake.depth)
+                guard ledge.minX...ledge.maxX ~= x else { continue }
+                bins[Int((x - ledge.minX) / ledge.width * 63)] += radius * min(1, (time - hit) * 5)
+            }
+        }
+        return bins.indices.map { i in
+            let mass = bins[max(0, i-1)] + bins[i] * 2 + bins[min(63, i+1)]
+            return (reduceMotion ? 2 : 5 * (1 - exp(-mass / 8))) * min(1, CGFloat(min(i, 63-i)) / 4)
+        }
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: economyMode ? 1.0 / 15 : 1.0 / 30, paused: reduceMotion)) { tick in
+            let time = reduceMotion ? 0 : CGFloat(max(0, tick.date.timeIntervalSince(start)))
+            Canvas { context, size in
+                guard size.height > 0 else { return }
+                let ledge = bar.insetBy(dx: min(27, bar.height / 2), dy: 0)
+                let canSettle = ledge.width > 0 && bar.minY > 0
+                for flake in Self.flakes {
+                    let radius = 0.85 + 1.65 * flake.depth
+                    let span = size.height + 2 * radius
+                    let y = (flake.y * span + time * (18 + 38 * flake.depth))
+                        .truncatingRemainder(dividingBy: span) - radius
+                    let x = flake.x * size.width + sin(time * 0.55 + flake.phase) * (5 + 9 * flake.depth)
+                    if canSettle {
+                        let speed = 18 + 38 * flake.depth
+                        let period = span / speed
+                        var first = (bar.minY - flake.y * span) / speed
+                        if first < 0 { first += period }
+                        let cycle = floor((time - first) / period)
+                        let hitTime = first + cycle * period
+                        let impactX = flake.x * size.width + sin(hitTime * 0.55 + flake.phase) * (5 + 9 * flake.depth)
+                        if y + radius >= bar.minY && impactX >= ledge.minX && impactX <= ledge.maxX { continue }
+                    }
+                    let rect = CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius)
+                    context.fill(Path(ellipseIn: rect), with: .color(.white.opacity(0.38 + 0.52 * flake.depth)))
+                }
+                if canSettle {
+                    var snow = Path()
+                    snow.move(to: CGPoint(x: ledge.minX, y: bar.minY + 0.5))
+                    let heights = snowHeights(on: bar, at: time)
+                    for (i, height) in heights.enumerated() {
+                        let u = CGFloat(i) / CGFloat(heights.count - 1)
+                        snow.addLine(to: CGPoint(x: ledge.minX + u * ledge.width, y: bar.minY + 0.5 - height))
+                    }
+                    snow.addLine(to: CGPoint(x: ledge.maxX, y: bar.minY + 0.5))
+                    snow.closeSubpath()
+                    context.fill(snow, with: .color(.white.opacity(0.92)))
+                }
+                for fall in falls where time - fall.time < 0.85 {
+                    let age = max(0, time - fall.time)
+                    let edge = fall.frame.insetBy(dx: min(27, fall.frame.height / 2), dy: 0)
+                    let step = edge.width / CGFloat(fall.heights.count - 1)
+                    for (i, h) in fall.heights.enumerated() where h > 0.06 {
+                        let seed = CGFloat(i) * 2.39996
+                        let x = edge.minX + CGFloat(i) * step + sin(seed) * age * 19
+                        let y = edge.minY - h + (190 + 80 * cos(seed)) * age * age
+                        let crumb = CGRect(x: x, y: y, width: step + 0.3, height: h)
+                        context.fill(Path(ellipseIn: crumb), with: .color(.white.opacity(max(0, 0.92 - age))))
+                    }
+                }
+            }
+        }
+        .onChange(of: Surface(id: songID, frame: bar)) { old, new in
+            guard old.id != new.id else { return }
+            let time = CGFloat(max(0, Date().timeIntervalSince(start)))
+            let heights = snowHeights(on: old.frame, at: time)
+            falls.removeAll { time - $0.time >= 0.85 }
+            if !reduceMotion && heights.contains(where: { $0 > 0.06 }) {
+                falls.append(Fall(time: time, frame: old.frame, heights: heights))
+            }
+            resetTime = time
+        }
+    }
+}
+
+private struct PlaylistFlight {
+    let start = Date()
+    let id: String
+}
+
+private struct RackScrollInput: UIViewRepresentable {
+    let count: Int
+    let step: CGFloat
+    let viewport: CGSize
+    let index: Int
+    let onContact: (Bool) -> Void
+    let onBegin: () -> Void
+    let onMove: (CGFloat) -> Void
+    let onStop: (Int) -> Void
+
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+        var input: RackScrollInput
+        var browsing = false
+        var lastIndex: Int?
+        private var dragStartY: CGFloat = 0
+        private var crossedIndex = 0
+        private var lastTick: CFTimeInterval = 0
+        private let tick = UISelectionFeedbackGenerator()
+        private let stop = UIImpactFeedbackGenerator(style: .soft)
+        init(_ input: RackScrollInput) { self.input = input }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+
+        @objc func contactChanged(_ recognizer: UILongPressGestureRecognizer) {
+            guard let view = recognizer.view as? UIScrollView else { return }
+            switch recognizer.state {
+            case .began:
+                input.onContact(true)
+            case .ended, .cancelled:
+                input.onContact(false)
+                if !browsing { input.onStop(boundedIndex(view.contentOffset.y)) }
+            default: break
+            }
+        }
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            dragStartY = scrollView.contentOffset.y
+            crossedIndex = boundedIndex(dragStartY)
+            tick.prepare()
+            stop.prepare()
+            browsing = true
+            input.onBegin()
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard browsing, input.step > 0 else { return }
+            let raw = scrollView.contentOffset.y / input.step
+            let last = CGFloat(max(0, input.count - 1))
+            let bounded = min(last, max(0, raw))
+            let eased = bounded - 0.077 * sin(2 * .pi * bounded)
+            input.onMove(eased + 0.25 * (raw - bounded))
+            let current = boundedIndex(scrollView.contentOffset.y)
+            if current != crossedIndex {
+                crossedIndex = current
+                let now = CACurrentMediaTime()
+                if now - lastTick >= 0.09 {
+                    tick.selectionChanged()
+                    tick.prepare()
+                    lastTick = now
+                }
+            }
+        }
+
+        func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint,
+                                       targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+            let release = scrollView.contentOffset.y
+            let travel = abs(release - dragStartY)
+            // Inertia grows with actual finger travel, even when a short flick is very fast.
+            let allowance = min(input.step * 0.55, max(0, travel - input.step * 0.4) * 0.26)
+            let projected = targetContentOffset.pointee.y - release
+            let carry = min(allowance, max(-allowance, projected))
+            targetContentOffset.pointee.y = CGFloat(boundedIndex(release + carry)) * input.step
+        }
+
+        private func boundedIndex(_ y: CGFloat) -> Int {
+            min(max(0, input.count - 1), max(0, Int((y / input.step).rounded())))
+        }
+
+        private func finish(_ view: UIScrollView) {
+            let index = boundedIndex(view.contentOffset.y)
+            guard browsing else { return }
+            if lastIndex != index && CACurrentMediaTime() - lastTick > 0.09 {
+                stop.impactOccurred(intensity: 0.62)
+            }
+            browsing = false
+            lastIndex = index
+            view.contentOffset.y = CGFloat(index) * input.step
+            input.onStop(index)
+        }
+
+        func scrollViewDidEndDecelerating(_ view: UIScrollView) { finish(view) }
+        func scrollViewDidEndDragging(_ view: UIScrollView, willDecelerate: Bool) {
+            if !willDecelerate {
+                let target = CGFloat(boundedIndex(view.contentOffset.y)) * input.step
+                if abs(target - view.contentOffset.y) > 0.5 {
+                    view.setContentOffset(CGPoint(x: 0, y: target), animated: true)
+                } else { finish(view) }
+            }
+        }
+        func scrollViewDidEndScrollingAnimation(_ view: UIScrollView) {
+            if browsing && !view.isDragging { finish(view) }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> UIScrollView {
+        let view = UIScrollView()
+        view.delegate = context.coordinator
+        let contact = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.contactChanged(_:)))
+        contact.minimumPressDuration = 0
+        contact.allowableMovement = .greatestFiniteMagnitude
+        contact.cancelsTouchesInView = false
+        contact.delegate = context.coordinator
+        view.addGestureRecognizer(contact)
+        view.showsVerticalScrollIndicator = false
+        view.contentInsetAdjustmentBehavior = .never
+        view.decelerationRate = .fast
+        view.bounces = true
+        return view
+    }
+
+    func updateUIView(_ view: UIScrollView, context: Context) {
+        let driver = context.coordinator
+        driver.input = self
+        let size = CGSize(width: viewport.width, height: viewport.height + CGFloat(max(0, count - 1)) * step)
+        if view.contentSize != size { view.contentSize = size }
+        if !driver.browsing && (driver.lastIndex != index || abs(view.contentOffset.y - CGFloat(index) * step) > 0.5) {
+            driver.lastIndex = index
+            view.contentOffset.y = CGFloat(index) * step
+        }
+    }
+}
+
+private struct RecordRackScene: UIViewRepresentable {
+    let options: [MusicPlaylistOption]
+    var position: CGFloat
+    let openIndex: Int
+    var opening: CGFloat
+    let confirmedID: String?
+    let viewport: CGSize
+    let reduceMotion: Bool
+    let artwork: (String) -> MPMediaItemArtwork?
+
+    final class Coordinator {
+        var records: [String: SCNNode] = [:]
+        let camera = SCNNode()
+        var fractured = false
+        var spillTint = SCNVector3Zero
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> SCNView {
+        let view = SCNView()
+        let scene = SCNScene()
+        scene.background.contents = UIColor.clear
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.scene = scene
+        view.antialiasingMode = .multisampling2X
+        view.preferredFramesPerSecond = 60
+        let camera = context.coordinator.camera
+        camera.camera = SCNCamera()
+        camera.camera?.usesOrthographicProjection = false
+        camera.camera?.projectionDirection = .horizontal
+        camera.camera?.fieldOfView = 44
+        camera.position = SCNVector3(0, 0, 3.95)
+        camera.look(at: SCNVector3Zero)
+        scene.rootNode.addChildNode(camera)
+        view.pointOfView = camera
+        let fill = SCNNode()
+        fill.light = SCNLight()
+        fill.light?.type = .ambient
+        fill.light?.intensity = 240
+        scene.rootNode.addChildNode(fill)
+        let key = SCNNode()
+        key.light = SCNLight()
+        key.light?.type = .directional
+        key.light?.intensity = 590
+        key.position = SCNVector3(-3, 6, 4)
+        key.look(at: SCNVector3Zero)
+        scene.rootNode.addChildNode(key)
+        return view
+    }
+
+    func updateUIView(_ view: SCNView, context: Context) {
+        guard let root = view.scene?.rootNode else { return }
+        let state = context.coordinator
+        if let confirmedID, let selected = state.records[confirmedID] {
+            if !state.fractured {
+                state.fractured = true
+                fracture(selected, in: view, records: state.records)
+            }
+            return
+        }
+        guard !options.isEmpty else {
+            for node in state.records.values { node.removeFromParentNode() }
+            state.records.removeAll()
+            return
+        }
+        let focus = min(options.count - 1, max(0, Int(position.rounded())))
+        let rowPitch: Float = 0.31
+        // Fit the fully opened sleeve and disc to the horizontal camera frustum.
+        let halfView = (state.camera.position.z - 0.41) * tan(Float(22) * .pi / 180)
+        let halfWidth = halfView * Float(max(0, 1 - 30 / max(1, viewport.width)))
+        let cameraDepth = state.camera.position.z - 0.41
+        let sleeveProjection = halfWidth / cameraDepth
+        let openScale = (2 * halfWidth) / (2.24 + sleeveProjection * (0.016 + 0.003))
+        // Halve the visible gap after projection, keeping adjacent sleeves clear of the open cover.
+        let coverHalfHeight = 0.79 * openScale / (cameraDepth - 0.016 * openScale)
+        let adjacentFarDepth = state.camera.position.z + 0.18 + 0.79 * 1.23
+        let touchingClearance = coverHalfHeight * adjacentFarDepth - 0.31
+        let expandedClearance = (touchingClearance + 1.43) / 2
+        // Translate each bank together, following the turning edge of its sleeve.
+        let amount = Float(opening)
+        let openTilt = (1 - amount) * Float.pi / 2
+        let edgeFraction = sin(amount * Float.pi / 2)
+        let sleeveScale = 1.23 + (openScale - 1.23) * amount
+        let edgeHeight = sleeveScale * (0.79 * edgeFraction + 0.016 * sin(openTilt))
+        let clearance = max(expandedClearance * edgeFraction, edgeHeight + 0.04 - rowPitch)
+        let openCenterX = -halfWidth + openScale * (0.79 + sleeveProjection * 0.016)
+        let halfHeight = 1.60 * viewport.height / max(1, viewport.width)
+        let radius = Int(ceil(halfHeight / CGFloat(rowPitch))) + 2
+        let visible = max(0, focus - radius)..<min(options.count, focus + radius + 1)
+        SCNTransaction.begin()
+        SCNTransaction.disableActions = true
+        defer { SCNTransaction.commit() }
+        let ids = Set(visible.map { options[$0].id })
+        for id in state.records.keys.filter({ !ids.contains($0) }) {
+            state.records.removeValue(forKey: id)?.removeFromParentNode()
+        }
+        for i in visible {
+            let option = options[i]
+            let node: SCNNode
+            if let existing = state.records[option.id] { node = existing }
+            else {
+                let pixelWidth = max(1, viewport.width * view.contentScaleFactor)
+                let corner = 8 * CGFloat(2 * halfView / openScale) / pixelWidth
+                node = makeRecord(option, cornerRadius: corner)
+                root.addChildNode(node)
+                state.records[option.id] = node
+            }
+            let distance = Float(CGFloat(i) - position)
+            let proximity = max(0, 1 - abs(distance))
+            let centered = proximity * proximity * (3 - 2 * proximity)
+            let pull = i == openIndex ? Float(opening) : 0
+            let side: Float = i == openIndex ? 0 : (i < openIndex ? -1 : 1)
+            node.position = SCNVector3(openCenterX * pull, -distance * rowPitch - side * clearance,
+                                       0.41 * pull - 0.18 * (1 - centered) * Float(opening))
+            let scale = 1.23 + (openScale - 1.23) * pull
+            node.scale = SCNVector3(scale, scale, scale)
+            // Parallel sleeves share one vanishing point at the selection line.
+            node.eulerAngles.x = i == openIndex ? openTilt : .pi / 2
+            guard let disc = node.childNode(withName: "disc", recursively: false) else { continue }
+            let reveal = max(0, (pull - 0.12) / 0.88)
+            disc.position.x = 0.69 * reveal * (2 - reveal)
+            if let shadow = node.childNode(withName: "discShadow", recursively: false) {
+                shadow.position = SCNVector3(disc.position.x + 0.025, -0.064, -0.045)
+                shadow.opacity = CGFloat(reveal) * 0.68
+            }
+            if let pressing = disc.childNode(withName: "pressing", recursively: false)?.geometry {
+                let strength = CGFloat(reveal * reveal * (3 - 2 * reveal))
+                let rim = pressing.firstMaterial
+                rim?.emission.intensity = strength * 0.36
+                pressing.materials[2].emission.intensity = strength * 0.56
+                if let core = node.childNode(withName: "luminousCore", recursively: false) {
+                    core.position.x = disc.position.x
+                    core.isHidden = strength == 0
+                    core.opacity = strength * 0.93
+                    if strength > 0, let color = rim?.emission.contents as? UIColor {
+                        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+                        color.getRed(&r, green: &g, blue: &b, alpha: nil)
+                        state.spillTint = SCNVector3(Float(r), Float(g), Float(b))
+                    }
+                }
+            }
+            if reveal > 0.02 && !reduceMotion {
+                if disc.action(forKey: "spin") == nil {
+                    disc.runAction(.repeatForever(.rotateBy(x: 0, y: 0, z: .pi * 2, duration: 7)), forKey: "spin")
+                }
+                disc.action(forKey: "spin")?.speed = CGFloat(reveal * reveal)
+            } else if disc.action(forKey: "spin") != nil {
+                disc.removeAction(forKey: "spin")
+            }
+        }
+        let reveal = max(0, (amount - 0.12) / 0.88)
+        for i in visible {
+            let distance = Float(abs(i - openIndex))
+            let spill = distance == 0 ? 0 : 0.39 * reveal * reveal * exp(0.76 * (1 - distance))
+            let tint = state.spillTint
+            let value = NSValue(scnVector3: SCNVector3(tint.x * spill, tint.y * spill, tint.z * spill))
+            for board in state.records[options[i].id]?.childNodes ?? [] where board.name == "sleeve" {
+                board.geometry?.setValue(value, forKey: "reflectedTint")
+                board.geometry?.setValue(i == openIndex ? amount : 0, forKey: "coverReveal")
+            }
+        }
+    }
+
+    private func fracture(_ selected: SCNNode, in view: SCNView, records: [String: SCNNode]) {
+        // Capture the selected geometry alone, preserving its exact projected silhouette and heatwave.
+        let others = records.values.filter { $0 !== selected }
+        SCNTransaction.begin()
+        SCNTransaction.disableActions = true
+        for node in others { node.isHidden = true }
+        SCNTransaction.commit()
+        SCNTransaction.flush()
+        let image = view.snapshot()
+        selected.isHidden = true
+        for node in others {
+            node.isHidden = false
+            node.runAction(.fadeOut(duration: 0.32))
+        }
+        guard let pixels = image.cgImage else { return }
+        let screen = view.bounds
+        let overlay = UIView(frame: screen)
+        overlay.isUserInteractionEnabled = false
+        overlay.backgroundColor = .clear
+        // Keep the capture in rack coordinates but let its trails cross the safe area.
+        let host = view.window as UIView? ?? view
+        overlay.frame = view.convert(screen, to: host)
+        host.addSubview(overlay)
+        let top = overlay.convert(host.bounds.origin, from: host).y
+        let intake = CGPoint(x: screen.midX, y: top - 5)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) { overlay.removeFromSuperview() }
+        let height = screen.width * 0.77
+        let area = CGRect(x: 0, y: screen.midY - height / 2, width: screen.width, height: height)
+        // Sample the captured alpha so transparent corners never emit dust.
+        let sampleWidth = 96
+        let sampleHeight = max(1, Int(CGFloat(sampleWidth) * screen.height / screen.width))
+        let sampler = CGContext(data: nil, width: sampleWidth, height: sampleHeight, bitsPerComponent: 8,
+                                bytesPerRow: sampleWidth * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        sampler?.draw(pixels, in: CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
+        let rgba = sampler?.data?.assumingMemoryBound(to: UInt8.self)
+        var random = SystemRandomNumberGenerator()
+        let columns = 5, rows = 3
+        func vertex(_ x: Int, _ y: Int) -> CGPoint {
+            let j = CGFloat(x * 23 + y * 17)
+            let dx = x == 0 || x == columns ? 0 : 0.29 * sin(j)
+            let dy = y == 0 || y == rows ? 0 : 0.28 * cos(j * 1.7)
+            return CGPoint(x: area.minX + area.width * (CGFloat(x) + dx) / CGFloat(columns),
+                           y: area.minY + area.height * (CGFloat(y) + dy) / CGFloat(rows))
+        }
+        for y in 0..<rows {
+            for x in 0..<columns {
+                let a = vertex(x, y), b = vertex(x + 1, y)
+                let c = vertex(x + 1, y + 1), d = vertex(x, y + 1)
+                let triangles = (x + y).isMultiple(of: 2) ? [[a,b,c], [a,c,d]] : [[a,b,d], [b,c,d]]
+                for points in triangles {
+                    let path = UIBezierPath()
+                    path.move(to: points[0])
+                    path.addLine(to: points[1])
+                    path.addLine(to: points[2])
+                    path.close()
+                    let bounds = path.bounds
+                    guard bounds.width > 0, bounds.height > 0 else { continue }
+                    let local = UIBezierPath(cgPath: path.cgPath)
+                    local.apply(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+                    let mask = CAShapeLayer()
+                    mask.frame = CGRect(origin: .zero, size: bounds.size)
+                    mask.path = local.cgPath
+                    let shard = CALayer()
+                    shard.bounds = CGRect(origin: .zero, size: bounds.size)
+                    shard.contents = pixels
+                    shard.contentsRect = CGRect(x: bounds.minX / screen.width, y: bounds.minY / screen.height,
+                                                width: bounds.width / screen.width, height: bounds.height / screen.height)
+                    shard.mask = mask
+                    let center = CGPoint(x: bounds.midX, y: bounds.midY)
+                    shard.position = center
+                    overlay.layer.addSublayer(shard)
+                    let dx = (center.x - area.midX) / area.width
+                    let dy = (center.y - area.midY) / max(1, area.height)
+                    let split = CGPoint(x: center.x + dx * 8, y: center.y + dy * 7)
+                    let release = 0.12 + 0.42 * Double(dy + 0.5)
+                    let splitMotion = CABasicAnimation(keyPath: "position")
+                    splitMotion.fromValue = center
+                    splitMotion.toValue = split
+                    splitMotion.duration = release
+                    splitMotion.fillMode = .forwards
+                    splitMotion.timingFunction = .init(name: .easeOut)
+                    let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.fromValue = 1
+                    fade.toValue = 0
+                    fade.beginTime = release
+                    fade.duration = 0.22
+                    let motion = CAAnimationGroup()
+                    motion.animations = [splitMotion, fade]
+                    motion.duration = release + fade.duration
+                    motion.fillMode = .forwards
+                    motion.isRemovedOnCompletion = false
+                    shard.add(motion, forKey: "fracture")
+
+                    for grainIndex in 0..<16 {
+                        let u = sqrt(CGFloat.random(in: 0...1, using: &random))
+                        let v = CGFloat.random(in: 0...1, using: &random)
+                        let source = CGPoint(x: points[0].x * (1-u) + u * ((1-v)*points[1].x + v*points[2].x),
+                                             y: points[0].y * (1-u) + u * ((1-v)*points[1].y + v*points[2].y))
+                        let sx = min(sampleWidth-1, max(0, Int(source.x / screen.width * CGFloat(sampleWidth))))
+                        let sy = min(sampleHeight-1, max(0, Int(source.y / screen.height * CGFloat(sampleHeight))))
+                        guard let rgba else { continue }
+                        let pixel = rgba.advanced(by: (sy * sampleWidth + sx) * 4)
+                        guard pixel[3] > 18 else { continue }
+                        let grain = CALayer()
+                        let diameter = CGFloat.random(in: 1.2...3.2, using: &random)
+                        grain.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+                        grain.cornerRadius = diameter / 2
+                        let color = UIColor(red: 0.60 + 0.4 * CGFloat(pixel[0])/255,
+                                            green: 0.56 + 0.44 * CGFloat(pixel[1])/255,
+                                            blue: 0.65 + 0.35 * CGFloat(pixel[2])/255, alpha: 1)
+                        grain.backgroundColor = color.cgColor
+                        grain.opacity = 0
+                        overlay.layer.addSublayer(grain)
+                        let start = CGPoint(x: source.x + split.x - center.x, y: source.y + split.y - center.y)
+                        let drift = CGFloat.random(in: -20...20, using: &random)
+                        let path = UIBezierPath()
+                        path.move(to: start)
+                        // The flow narrows beneath the top edge, then exits the display.
+                        let throat = CGPoint(x: intake.x + drift * 0.11, y: intake.y + 7)
+                        path.addCurve(to: throat,
+                                      controlPoint1: CGPoint(x: start.x + drift * 0.3, y: start.y - screen.height * 0.10),
+                                      controlPoint2: CGPoint(x: throat.x, y: intake.y + screen.height * 0.12))
+                        path.addLine(to: CGPoint(x: intake.x + drift * 0.10, y: intake.y))
+                        if grainIndex.isMultiple(of: 5) {
+                            let filament = CAShapeLayer()
+                            filament.path = path.cgPath
+                            filament.fillColor = nil
+                            filament.strokeColor = color.withAlphaComponent(0.55).cgColor
+                            filament.lineWidth = 0.85
+                            filament.strokeEnd = 0
+                            overlay.layer.insertSublayer(filament, below: grain)
+                            let head = CABasicAnimation(keyPath: "strokeEnd")
+                            head.fromValue = 0
+                            head.toValue = 1
+                            head.duration = 0.52
+                            head.fillMode = .forwards
+                            let tail = CABasicAnimation(keyPath: "strokeStart")
+                            tail.fromValue = 0
+                            tail.toValue = 1
+                            tail.beginTime = 0.13
+                            tail.duration = 0.52
+                            let stream = CAAnimationGroup()
+                            stream.animations = [head, tail]
+                            stream.beginTime = filament.convertTime(CACurrentMediaTime(), from: nil) + release
+                            stream.duration = 0.65
+                            filament.add(stream, forKey: "stream")
+                        }
+                        let lift = CAKeyframeAnimation(keyPath: "position")
+                        lift.path = path.cgPath
+                        lift.calculationMode = .paced
+                        lift.timingFunction = CAMediaTimingFunction(controlPoints: 0.48, 0, 0.91, 0.70)
+                        let light = CAKeyframeAnimation(keyPath: "opacity")
+                        light.values = [0, 0.96, 0.84, 0.90]
+                        light.keyTimes = [0, 0.13, 0.94, 1]
+                        let dust = CAAnimationGroup()
+                        dust.animations = [lift, light]
+                        dust.beginTime = grain.convertTime(CACurrentMediaTime(), from: nil) + release + Double.random(in: 0...0.09, using: &random)
+                        dust.duration = Double.random(in: 0.60...0.72, using: &random)
+                        dust.fillMode = .forwards
+                        dust.isRemovedOnCompletion = false
+                        grain.add(dust, forKey: "dust")
+                    }
+                }
+            }
+        }
+    }
+
+    private func material(_ color: UIColor) -> SCNMaterial {
+        let material = SCNMaterial()
+        material.diffuse.contents = color
+        material.lightingModel = .blinn
+        return material
+    }
+
+    // Evaluate height in the projected sleeve, so the lower edge stays in shadow
+    // both above and below the perspective center. Fade it away as the cover opens.
+    private static let sleeveShade = """
+    #pragma arguments
+    float3 reflectedTint;
+    float coverReveal;
+    #pragma body
+    float4 center = scn_node.modelViewTransform[3];
+    float4 extent = scn_node.modelViewTransform[1] * 0.79;
+    float4 a = scn_frame.projectionTransform * (center + extent);
+    float4 b = scn_frame.projectionTransform * (center - extent);
+    float4 point = scn_frame.projectionTransform * float4(_surface.position, 1.0);
+    float ay = a.y / a.w;
+    float by = b.y / b.w;
+    float lower = (max(ay, by) - point.y / point.w) / max(abs(ay - by), 0.0001);
+    float tilt = abs(normalize(scn_node.modelViewTransform[1].xyz).z);
+    float reveal = smoothstep(0.0, 1.0, coverReveal);
+    _surface.emission.rgb += _surface.diffuse.rgb * reveal;
+    _surface.diffuse.rgb *= (1.0 - reveal) * mix(1.0, 0.67, tilt * tilt);
+    _surface.diffuse.rgb *= 1.0 - 0.46 * smoothstep(0.08, 1.0, lower) * tilt * tilt;
+    _surface.emission.rgb += reflectedTint * (0.16 + _surface.diffuse.rgb) * smoothstep(0.12, 0.9, _surface.diffuseTexcoord.x);
+    """
+
+    private func makeRecord(_ option: MusicPlaylistOption, cornerRadius: CGFloat) -> SCNNode {
+        let cover = artwork(option.id)?.image(at: CGSize(width: 420, height: 420))
+        let jacketImage = cover ?? Self.placeholder(option.title)
+        let root = SCNNode()
+        let ink = material(.white)
+        ink.diffuse.contents = jacketImage
+        let edge = material(UIColor(white: 0.48, alpha: 1))
+        for z: Float in [-0.014, 0.014] {
+            let outline = UIBezierPath(roundedRect: CGRect(x: -0.79, y: -0.79, width: 1.58, height: 1.58),
+                                       cornerRadius: cornerRadius)
+            outline.flatness = 0.001
+            let sheet = SCNShape(path: outline, extrusionDepth: 0.004)
+            sheet.materials = [ink, ink, edge]
+            sheet.shaderModifiers = [.surface: Self.sleeveShade]
+            let board = SCNNode(geometry: sheet)
+            board.name = "sleeve"
+            board.position.z = z
+            root.addChildNode(board)
+        }
+        let strip = SCNBox(width: 1.58 - 2 * cornerRadius, height: 0.008, length: 0.031, chamferRadius: 0.001)
+        let title = material(.white)
+        title.lightingModel = .constant
+        title.diffuse.contents = Self.spineLabel(option, image: jacketImage)
+        strip.materials = [edge, edge, edge, edge, title, edge]
+        let top = SCNNode(geometry: strip)
+        top.position.y = 0.784
+        root.addChildNode(top)
+
+        let disc = SCNNode()
+        disc.name = "disc"
+        let tint = jacketImage.magicAverageColor ?? .lightGray
+        let film = material(tint)
+        film.diffuse.contents = Self.grooves
+        film.multiply.contents = tint
+        film.specular.contents = UIColor(white: 0.15, alpha: 1)
+        film.shininess = 0.74
+        film.transparency = 0.39
+        film.blendMode = .alpha
+        film.writesToDepthBuffer = false
+        let pressing = SCNTube(innerRadius: 0.019, outerRadius: 0.750, height: 0.016)
+        pressing.radialSegmentCount = 96
+        let rim = material(tint)
+        rim.specular.contents = UIColor.white
+        rim.transparency = 0.72
+        pressing.materials = [rim, rim, film, film]
+        let platter = SCNNode(geometry: pressing)
+        platter.eulerAngles.x = .pi / 2
+        platter.name = "pressing"
+        var hue: CGFloat = 0, saturation: CGFloat = 0
+        tint.getHue(&hue, saturation: &saturation, brightness: nil, alpha: nil)
+        let glowColor = UIColor(hue: hue, saturation: saturation * 0.72, brightness: 1, alpha: 1)
+        for surface in [film, rim] {
+            surface.emission.contents = glowColor
+            surface.emission.intensity = 0
+        }
+        let coreFace = SCNPlane(width: 1.50, height: 1.50)
+        let coreMaterial = SCNMaterial()
+        coreMaterial.lightingModel = .constant
+        coreMaterial.diffuse.contents = Self.grooves
+        coreMaterial.multiply.contents = glowColor
+        coreMaterial.isDoubleSided = true
+        coreMaterial.writesToDepthBuffer = false
+        let pattern = option.id.utf8.reduce(UInt32(2166136261)) { ($0 ^ UInt32($1)) &* 16777619 }
+        coreMaterial.setValue(Float(pattern % 65536) / 65536 * 6.283185, forKey: "waveSeed")
+        let waveSpeed = reduceMotion ? "0.0" : "0.18"
+        coreMaterial.shaderModifiers = [.surface: """
+        #pragma arguments
+        float waveSeed;
+        #pragma transparent
+        #pragma body
+        float2 uv = _surface.diffuseTexcoord - 0.5;
+        float r = length(uv);
+        if (r > 0.5 || r < 0.013) discard_fragment();
+        // Polar wavefronts adapted from React Bits Heatwave, anchored inside the pressing.
+        float time = scn_frame.time * \(waveSpeed);
+        float drift = sin(time * 0.59 + waveSeed);
+        float2 p = float2((uv.x - 0.18 - 0.07 * drift) * 1.12, 0.41 - uv.y);
+        float radius = max(length(p), 0.001);
+        float angle = atan2(p.x, p.y);
+        float spread = exp(-pow(abs(angle - 0.22 * drift) / 1.15, 2.4));
+        float travel = pow(radius, 0.65) * (5.4 + 0.55 * sin(waveSeed)) - time;
+        float bend = sin(angle * 2.1 + radius * 5.0 - time * 0.83 + waveSeed);
+        float phase = travel + 0.22 * bend + 0.19 * sin(travel * 1.47 + waveSeed);
+        float width = 2.1 + 0.85 * sin(radius * 9.0 + angle + time * 0.43);
+        float crest = pow(max(0.0, sin(3.14159 * fract(phase + waveSeed))), width);
+        float shimmer = 0.84 + 0.16 * sin(travel * 2.3 - angle * 1.6 + waveSeed);
+        float heat = spread * smoothstep(0.015, 0.12, radius) * crest * shimmer;
+        _surface.diffuse.rgb *= 0.63 + 0.48 * heat;
+        _surface.diffuse.rgb += float3(0.30, 0.23, 0.17) * heat * heat;
+        """]
+        coreFace.materials = [coreMaterial]
+        let core = SCNNode(geometry: coreFace)
+        core.name = "luminousCore"
+        core.opacity = 0
+        root.addChildNode(core)
+        disc.addChildNode(platter)
+        // A rounded lip catches the key light even when the disc faces the camera.
+        let lip = SCNTorus(ringRadius: 0.750, pipeRadius: 0.0055)
+        lip.ringSegmentCount = pressing.radialSegmentCount
+        lip.pipeSegmentCount = 12
+        lip.materials = [rim]
+        let lipNode = SCNNode(geometry: lip)
+        lipNode.eulerAngles.x = .pi / 2
+        disc.addChildNode(lipNode)
+        let label = SCNTube(innerRadius: 0.019, outerRadius: 0.24, height: 0.017)
+        label.radialSegmentCount = 64
+        label.materials = [ink]
+        let hub = SCNNode(geometry: label)
+        hub.eulerAngles.x = .pi / 2
+        disc.addChildNode(hub)
+        let shadowPlane = SCNPlane(width: 1.72, height: 1.72)
+        let shade = material(.black)
+        shade.lightingModel = .constant
+        shade.diffuse.contents = Self.discShadowTexture
+        shade.writesToDepthBuffer = false
+        shadowPlane.materials = [shade]
+        let shadow = SCNNode(geometry: shadowPlane)
+        shadow.name = "discShadow"
+        shadow.renderingOrder = -1
+        shadow.opacity = 0
+        root.addChildNode(shadow)
+
+        root.addChildNode(disc)
+        return root
+    }
+
+    private static func spineLabel(_ option: MusicPlaylistOption, image: UIImage) -> UIImage {
+        let size = CGSize(width: 840, height: 60)
+        let paper = image.magicAverageColor ?? .darkGray
+        var white: CGFloat = 0
+        paper.getWhite(&white, alpha: nil)
+        let ink: UIColor = white > 0.55 ? .black : .white
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { renderer in
+            paper.setFill()
+            renderer.fill(CGRect(origin: .zero, size: size))
+            image.draw(in: CGRect(x: 3, y: 2, width: 56, height: 56))
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingTail
+            (option.title as NSString).draw(with: CGRect(x: 76, y: 6, width: 670, height: 49),
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: [.font: UIFont.systemFont(ofSize: 38, weight: .semibold),
+                             .foregroundColor: ink, .paragraphStyle: paragraph], context: nil)
+            ("LP" as NSString).draw(at: CGPoint(x: 782, y: 20),
+                withAttributes: [.font: UIFont.boldSystemFont(ofSize: 19), .foregroundColor: ink])
+        }
+    }
+
+    private static let discShadowTexture = UIGraphicsImageRenderer(size: CGSize(width: 192, height: 192)).image { renderer in
+        let colors = [UIColor.black.withAlphaComponent(0.10).cgColor,
+                      UIColor.black.withAlphaComponent(0.13).cgColor,
+                      UIColor.black.withAlphaComponent(0.31).cgColor,
+                      UIColor.black.withAlphaComponent(0).cgColor]
+        guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors as CFArray,
+                                        locations: [0, 0.67, 0.85, 1]) else { return }
+        let center = CGPoint(x: 96, y: 96)
+        renderer.cgContext.drawRadialGradient(gradient, startCenter: center, startRadius: 0,
+                                              endCenter: center, endRadius: 96, options: [])
+    }
+
+    private static let grooves = UIGraphicsImageRenderer(size: CGSize(width: 384, height: 384)).image { renderer in
+        UIColor(white: 0.88, alpha: 1).setFill()
+        renderer.fill(CGRect(x: 0, y: 0, width: 384, height: 384))
+        let ctx = renderer.cgContext
+        ctx.setLineWidth(0.8)
+        ctx.setStrokeColor(UIColor.black.withAlphaComponent(0.18).cgColor)
+        for inset in stride(from: 3, through: 128, by: 3) {
+            ctx.strokeEllipse(in: CGRect(x: inset, y: inset, width: 384 - inset * 2, height: 384 - inset * 2))
+        }
+    }
+
+    private static func placeholder(_ title: String) -> UIImage {
+        UIGraphicsImageRenderer(size: CGSize(width: 300, height: 300)).image { ctx in
+            let hue = CGFloat(title.utf8.reduce(0) { ($0 * 31 + Int($1)) % 360 }) / 360
+            UIColor(hue: hue, saturation: 0.45, brightness: 0.45, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 300))
+            (title as NSString).draw(in: CGRect(x: 18, y: 200, width: 265, height: 82),
+                                     withAttributes: [.font: UIFont.boldSystemFont(ofSize: 28), .foregroundColor: UIColor.white])
+        }
+    }
+}
+
+#if DEBUG
+struct RecordRackPreview: View {
+    @StateObject private var connector: MusicConnectionManager
+    init() {
+        let manager = MusicConnectionManager()
+        manager.applePlaylists = ["Indigo", "Bloom", "Midnight", "Wave", "In Rainbows", "Daylight", "After Hours", "Sunset", "Satellite", "Blue"].enumerated().map {
+            MusicPlaylistOption(id: "preview-\($0.offset)", title: $0.element, count: 12 + $0.offset)
+        }
+        _connector = StateObject(wrappedValue: manager)
+    }
+    var body: some View {
+        PlaylistRecordShelf(connector: connector, initialSelection: "preview-4", onClose: {})
+    }
+}
+#endif
 
 private struct InitialLibraryLoadingOverlay: View {
     var body: some View {
@@ -1925,47 +2941,33 @@ private struct InitialLibraryLoadingOverlay: View {
 
 private struct ProfilePage: View {
     @ObservedObject var connector: MusicConnectionManager
+    var allowsSuitcase = false
     var onShowFlexPlayer: () -> Void = {}
     let onClose: () -> Void
     @AppStorage("duoOuterLayoutEnabled") private var duoOuterLayoutEnabled = false
+    @AppStorage("homeEasterEggEnabled") private var homeEasterEggEnabled = true
     @State private var isPrivacyPolicyPresented = false
 
     var body: some View {
-        GeometryReader { proxy in
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
                 HStack {
+                    Text("设置")
+                        .font(.title2.bold())
+                        .foregroundStyle(.white)
+                    Spacer()
                     Button(action: onClose) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.90))
-                            .frame(width: 40, height: 40)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .frame(width: 32, height: 32)
                             .background(.white.opacity(0.10), in: Circle())
+                            .frame(width: 44, height: 44)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("返回首页")
-
-                    Spacer()
-
-                    Text("我的音乐")
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.white)
-
-                    Spacer()
-
-                    Color.clear
-                        .frame(width: 40, height: 40)
+                    .accessibilityLabel("关闭设置")
                 }
-                .frame(height: 44)
                 .padding(.horizontal, 20)
-                .padding(.top, proxy.safeAreaInsets.top)
-                .offset(y: -45)
-
-                BadgePhysicsPanel(songs: connector.discoverySongs)
-                    .frame(height: min(180, proxy.size.height * 0.24))
-                    .padding(.top, 15)
-                    .padding(.bottom, 0)
-                    .allowsHitTesting(false)
-                    .offset(y: -75)
+                .padding(.top, 18)
+                .padding(.bottom, 8)
 
                 SettingsContentStack(connector: connector) {
                     MusicConnectionControl(
@@ -1980,11 +2982,6 @@ private struct ProfilePage: View {
                         onConnect: {
                             Task {
                                 await connector.connectAppleMusic()
-                                if connector.isAppleMusicReady {
-                                    withAnimation(.smooth(duration: 0.22, extraBounce: 0.0)) {
-                                        onClose()
-                                    }
-                                }
                             }
                         },
                         onDisconnect: {
@@ -2006,13 +3003,25 @@ private struct ProfilePage: View {
                     .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
                     .accessibilityIdentifier("duo-layout-toggle")
 
+                    Toggle(isOn: $homeEasterEggEnabled) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("首页彩蛋").font(.headline)
+                            Text("圣诞飘雪").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(Color(red: 0.76, green: 0.20, blue: 0.46))
+                    .padding(16)
+                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
+                    .accessibilityIdentifier("home-easter-egg-toggle")
+
+                    if allowsSuitcase {
                     Button(action: onShowFlexPlayer) {
                         HStack(spacing: 12) {
                             Image(systemName: "rectangle.split.1x2")
                                 .font(.system(size: 22))
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("悬停模式").font(.headline)
-                                Text("上屏歌词，下屏封面队列")
+                                Text("Duo 播放器").font(.headline)
+                                Text("正在播放与歌曲队列 · iPhone Duo")
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.65))
                             }
@@ -2025,16 +3034,13 @@ private struct ProfilePage: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("open-flex-player")
+                    }
 
                     PlaylistCuratorPanel(connector: connector)
 
                     ArtistPlaybackPanel(connector: connector) { artistID in
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.70)
-                        if connector.playArtistRadio(artistID: artistID) {
-                            withAnimation(.smooth(duration: 0.22, extraBounce: 0.0)) {
-                                onClose()
-                            }
-                        }
+                        connector.playArtistRadio(artistID: artistID)
                     }
 
                     PrivacySupportPanel {
@@ -2052,9 +3058,6 @@ private struct ProfilePage: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 20)
                 .padding(.top, 4)
-                .offset(y: -75)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .sheet(isPresented: $isPrivacyPolicyPresented) {
             PrivacyPolicyView()
@@ -2285,7 +3288,7 @@ private struct SettingsContentStack<Content: View>: View {
 
     var body: some View {
         ScrollView(showsIndicators: false) {
-            VStack(spacing: 12) {
+            LazyVStack(spacing: 12) {
                 content
             }
             .padding(.top, 2)
@@ -2739,21 +3742,13 @@ private struct ArtistPlaybackPanel: View {
     @ObservedObject var connector: MusicConnectionManager
     let onSelectArtist: (String) -> Void
 
-    private var options: [ArtistPlaybackOption] {
-        connector.artistPlaybackOptions
-    }
+    @State private var options: [ArtistPlaybackOption] = []
+    @State private var isLoading = true
+    @State private var showsArtists = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Menu {
-                ForEach(options) { option in
-                    Button {
-                        onSelectArtist(option.id)
-                    } label: {
-                        Label("\(option.name) · \(option.count) 首", systemImage: "play.circle")
-                    }
-                }
-            } label: {
+            Button { showsArtists = true } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "person.wave.2.fill")
                         .font(.system(size: 15, weight: .bold))
@@ -2767,7 +3762,7 @@ private struct ArtistPlaybackPanel: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(.white.opacity(0.68))
 
-                        Text(statusText)
+                        Text(options.isEmpty ? (isLoading ? "正在整理歌手…" : "暂无可播放歌手") : "\(options.count) 位歌手")
                             .font(.system(size: 15, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
@@ -2789,7 +3784,7 @@ private struct ArtistPlaybackPanel: View {
 
             if options.isEmpty == false {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    LazyHStack(spacing: 8) {
                         ForEach(options.prefix(12)) { option in
                             ArtistPlaybackChip(option: option) {
                                 onSelectArtist(option.id)
@@ -2801,16 +3796,27 @@ private struct ArtistPlaybackPanel: View {
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
         }
-        .onAppear {
-            PlayerArtworkWarmupCache.shared.preload(songs: options.map(\.previewSong))
+        .task(id: connector.songCacheRevision) {
+            isLoading = true
+            let updated = await connector.loadArtistPlaybackOptions()
+            guard !Task.isCancelled else { return }
+            options = updated
+            isLoading = false
         }
-        .onChange(of: options.map(\.id)) { _, _ in
-            PlayerArtworkWarmupCache.shared.preload(songs: options.map(\.previewSong))
+        .sheet(isPresented: $showsArtists) {
+            NavigationStack {
+                List(options) { option in
+                    Button("\(option.name) · \(option.count) 首") {
+                        showsArtists = false
+                        onSelectArtist(option.id)
+                    }
+                }
+                .navigationTitle("选择歌手播放")
+                .toolbar {
+                    Button("关闭") { showsArtists = false }
+                }
+            }
         }
-    }
-
-    private var statusText: String {
-        return options.isEmpty ? "暂无可播放歌手" : "\(options.count) 位歌手"
     }
 }
 
@@ -3017,6 +4023,7 @@ private final class MusicConnectionManager: ObservableObject {
     }
 
     private func rebuildSongCaches() {
+        cachedArtistPlaybackOptions = nil
         let libraryItems = homeLibraryItems
         if isFilteringToSelectedApplePlaylist {
             homeSurfaceSongsCache = uniqueDiscoverySongs(from: librarySongs)
@@ -3082,26 +4089,42 @@ private final class MusicConnectionManager: ObservableObject {
         return playScore + recencyScore
     }
 
-    var artistPlaybackOptions: [ArtistPlaybackOption] {
-        let groupedSongs = Dictionary(grouping: artistPlaybackSongPool()) { song in
-            normalizedArtistForRecommendation(song.artist)
-        }
+    private var cachedArtistPlaybackOptions: [ArtistPlaybackOption]?
 
-        return groupedSongs.compactMap { artistID, songs -> ArtistPlaybackOption? in
-            guard artistID.isEmpty == false, let previewSong = songs.first else { return nil }
-            return ArtistPlaybackOption(
-                id: artistID,
-                name: displayArtistName(from: songs),
-                count: songs.count,
-                previewSong: previewSong
-            )
-        }
-        .sorted { lhs, rhs in
-            if lhs.count == rhs.count {
-                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    func loadArtistPlaybackOptions() async -> [ArtistPlaybackOption] {
+        if let cachedArtistPlaybackOptions { return cachedArtistPlaybackOptions }
+        let revision = songCacheRevision
+        let sources = [homeSurfaceSongs, discoverySongs, librarySongs, recommendedSongs, discoveryExtraSongs]
+        let worker = Task.detached(priority: .utility) { [self] in
+            let songs = uniqueDiscoverySongs(from: sources.flatMap { $0 })
+            guard !Task.isCancelled else { return [ArtistPlaybackOption]() }
+            let groupedSongs = Dictionary(grouping: songs.filter {
+                $0.isPlayable && !$0.isPlaceholder && !$0.isAlbumCard && isSelectableArtist($0.artist)
+            }) { normalizedArtistForRecommendation($0.artist) }
+            return groupedSongs.compactMap { artistID, songs -> ArtistPlaybackOption? in
+                guard artistID.isEmpty == false, let previewSong = songs.first else { return nil }
+                return ArtistPlaybackOption(
+                    id: artistID,
+                    name: displayArtistName(from: songs),
+                    count: songs.count,
+                    previewSong: previewSong
+                )
             }
-            return lhs.count > rhs.count
+            .sorted { lhs, rhs in
+                if lhs.count == rhs.count {
+                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                }
+                return lhs.count > rhs.count
+            }
         }
+        let options = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        guard !Task.isCancelled, revision == songCacheRevision else { return [] }
+        cachedArtistPlaybackOptions = options
+        return options
     }
 
     @discardableResult
@@ -3255,13 +4278,13 @@ private final class MusicConnectionManager: ObservableObject {
         }
     }
 
-    private func isSelectableArtist(_ artist: String) -> Bool {
+    nonisolated private func isSelectableArtist(_ artist: String) -> Bool {
         let normalizedArtist = normalizedArtistForRecommendation(artist)
         return normalizedArtist.isEmpty == false &&
             normalizedArtist != "unknown artist"
     }
 
-    private func displayArtistName(from songs: [DemoSong]) -> String {
+    nonisolated private func displayArtistName(from songs: [DemoSong]) -> String {
         Dictionary(grouping: songs, by: \.artist)
             .sorted { lhs, rhs in
                 if lhs.value.count == rhs.value.count {
@@ -3344,6 +4367,7 @@ private final class MusicConnectionManager: ObservableObject {
     func disconnectAppleMusic() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         appleMusicConnected = false
+        playbackSourcePlaylistID = nil
         selectedApplePlaylistID = MusicPlaylistOption.allID
         librarySongs = []
         libraryAlbumCards = []
@@ -3452,8 +4476,19 @@ private final class MusicConnectionManager: ObservableObject {
         MPMediaLibrary.default().beginGeneratingLibraryChangeNotifications()
 
         let playlistCollections = appleMusicPlaylistCollections()
+        playlistIDsByTrack.removeAll(keepingCapacity: true)
+        playlistArtwork.removeAll(keepingCapacity: true)
+        for collection in playlistCollections {
+            let id = playlistID(for: collection)
+            guard !id.isEmpty else { continue }
+            for track in collection.items where track.persistentID != 0 {
+                playlistIDsByTrack[track.persistentID, default: []].append(id)
+            }
+            playlistArtwork[id] = collection.representativeItem?.artwork
+        }
         applePlaylists = appleMusicPlaylists(from: playlistCollections)
         let items = mediaItemsFromLibrary(playlistCollections: playlistCollections)
+        playlistArtwork[MusicPlaylistOption.allID] = playlistCollections.lazy.compactMap { $0.representativeItem?.artwork }.first ?? items.first?.artwork
         let palettes = DemoSong.library.map(\.colors)
         suppressSongCacheRebuild = true
         librarySongs = items.enumerated().map { index, item in
@@ -3496,6 +4531,32 @@ private final class MusicConnectionManager: ObservableObject {
         refreshHomeFeed()
         refreshRecommendations()
         syncPlaybackState()
+    }
+
+    private var playlistArtwork: [String: MPMediaItemArtwork] = [:]
+
+    @AppStorage("playbackSourcePlaylistID") private var playbackSourcePlaylistID: String?
+    private var playlistIDsByTrack: [MPMediaEntityPersistentID: [String]] = [:]
+
+    var playingPlaylistShelfID: String {
+        let available = Set(applePlaylists.map(\.id))
+        let fallback = available.contains(selectedApplePlaylistID) ? selectedApplePlaylistID : MusicPlaylistOption.allID
+        guard let song = currentSong else { return fallback }
+        let matches = song.mediaPersistentID.flatMap { playlistIDsByTrack[$0] } ?? []
+        if let source = playbackSourcePlaylistID,
+           source == MusicPlaylistOption.allID || matches.contains(source) { return source }
+        if matches.contains(selectedApplePlaylistID) { return selectedApplePlaylistID }
+        return matches.first ?? MusicPlaylistOption.allID
+    }
+
+    func playlistArt(for id: String) -> MPMediaItemArtwork? { playlistArtwork[id] }
+
+    func playHomePlaylist(_ id: String) {
+        if selectedApplePlaylistID != id { selectApplePlaylist(id) }
+        if let first = librarySongs.first(where: { $0.isPlayable }) {
+            playbackSourcePlaylistID = id
+            queuePlayback(for: first, in: librarySongs, randomizeQueue: false)
+        }
     }
 
     func selectApplePlaylist(_ optionID: String) {
@@ -3663,11 +4724,11 @@ private final class MusicConnectionManager: ObservableObject {
         return ""
     }
 
-    private func normalizedSongKey(title: String, artist: String) -> String {
+    nonisolated private func normalizedSongKey(title: String, artist: String) -> String {
         "\(normalizedTitleForRecommendation(title))|\(normalizedArtistForRecommendation(artist))"
     }
 
-    private func normalizedTitleForRecommendation(_ title: String) -> String {
+    nonisolated private func normalizedTitleForRecommendation(_ title: String) -> String {
         title
             .lowercased()
             .replacingOccurrences(
@@ -3680,7 +4741,7 @@ private final class MusicConnectionManager: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func normalizedArtistForRecommendation(_ artist: String) -> String {
+    nonisolated private func normalizedArtistForRecommendation(_ artist: String) -> String {
         artist
             .lowercased()
             .replacingOccurrences(of: #"(\s+feat\.?.*|\s+ft\.?.*)$"#, with: "", options: .regularExpression)
@@ -3702,6 +4763,9 @@ private final class MusicConnectionManager: ObservableObject {
     }
 
     func queuePlayback(for song: DemoSong, in queueSongs: [DemoSong]? = nil) {
+        if song.isPlayable || song.isAlbumCard {
+            playbackSourcePlaylistID = selectedApplePlaylistID
+        }
         queuePlayback(for: song, in: queueSongs, randomizeQueue: true)
     }
 
@@ -3767,14 +4831,6 @@ private final class MusicConnectionManager: ObservableObject {
             self.queuePlayback(for: song, in: queueSongs, randomizeQueue: false)
         }
         return true
-    }
-
-    func queuedNeighbor(for song: DemoSong, step: Int, fallbackSongs: [DemoSong]) -> DemoSong? {
-        if let queuedSong = adjacentSong(to: song, step: step, in: activePlaybackQueue) {
-            return queuedSong
-        }
-        let candidates = uniquePlayableSongs(from: fallbackSongs).filter { isSameSong($0, song) == false }
-        return timeRecommendedRankedSongs(from: candidates).first
     }
 
     func playQueuedNeighbor(from song: DemoSong, step: Int, fallbackSongs: [DemoSong]) -> DemoSong? {
@@ -3984,7 +5040,6 @@ private final class MusicConnectionManager: ObservableObject {
         switch phase {
         case .active:
             startPlaybackSync()
-            syncPlaybackState()
             _ = playbackCoreState.returnToForeground(
                 observedSongID: playingSongID,
                 progress: currentPlaybackProgress,
@@ -4002,7 +5057,19 @@ private final class MusicConnectionManager: ObservableObject {
         }
     }
 
-    private var currentPlaybackProgress: TimeInterval {
+    var playbackDuration: TimeInterval {
+        let seconds = previewAudioPlayer?.currentItem?.duration.seconds ?? musicPlayer.nowPlayingItem?.playbackDuration ?? currentSong?.mediaItem?.playbackDuration ?? 0
+        return seconds.isFinite ? max(0, seconds) : 0
+    }
+
+    func seekPlayback(to seconds: TimeInterval) {
+        guard seconds.isFinite else { return }
+        let target = min(max(0, seconds), playbackDuration)
+        if let previewAudioPlayer { previewAudioPlayer.seek(to: CMTime(seconds: target, preferredTimescale: 600)) }
+        else { musicPlayer.currentPlaybackTime = target }
+    }
+
+    var currentPlaybackProgress: TimeInterval {
         if let previewAudioPlayer {
             let seconds = previewAudioPlayer.currentTime().seconds
             return seconds.isFinite ? max(0, seconds) : 0
@@ -4767,7 +5834,7 @@ private final class MusicConnectionManager: ObservableObject {
         return false
     }
 
-    private func uniqueDiscoverySongs(from songs: [DemoSong]) -> [DemoSong] {
+    nonisolated private func uniqueDiscoverySongs(from songs: [DemoSong]) -> [DemoSong] {
         var seenAlbumIDs = Set<MPMediaEntityPersistentID>()
         var seenKeys = Set<String>()
         var seenStoreIDs = Set<String>()
@@ -4778,8 +5845,8 @@ private final class MusicConnectionManager: ObservableObject {
                 guard seenAlbumIDs.insert(albumID).inserted else { return nil }
                 return song
             }
-            if let mediaItem = song.mediaItem {
-                guard seenMediaIDs.insert(mediaItem.persistentID).inserted else { return nil }
+            if let mediaID = song.mediaPersistentID {
+                guard seenMediaIDs.insert(mediaID).inserted else { return nil }
                 return song
             }
             if let storeID = song.storeID {
@@ -4797,10 +5864,6 @@ private final class MusicConnectionManager: ObservableObject {
         homeFeedRequestID &+= 1
 
         let seedSongs = homeFeedSeedSongs()
-        if isInitialLibraryLoading, seedSongs.isEmpty {
-            isHomeFeedRefreshing = false
-            return
-        }
         let sessionSalt = homeFeedSessionSalt
         let requestID = homeFeedRequestID
         let provisionalFeed = provisionalHomeFeedSongs(sessionSalt: sessionSalt)
@@ -4852,6 +5915,16 @@ private final class MusicConnectionManager: ObservableObject {
         let isStartupPass = isInitialLibraryLoading
         let storefronts = homeFeedStorefronts(sessionSalt: sessionSalt)
         let profile = musicTasteProfile(from: seedSongs)
+        // A new installation has no seeds. Publish a small playable catalog before
+        // fetching the full chart/recommendation mix so the UI can load immediately.
+        if seedSongs.isEmpty && homeFeedSongs.isEmpty {
+            let firstSongs = await fetchAppleCatalogSongs(
+                queries: Array(homeFeedFrontDoorQueries(from: profile).prefix(2)),
+                seedSongs: [], maxCount: 12, idBase: 1_100_000,
+                profile: profile, storefronts: storefronts
+            )
+            if !firstSongs.isEmpty { return firstSongs }
+        }
         let chartLayers = await fetchHomeChartLayers(
             storefronts: storefronts,
             seedSongs: seedSongs,
@@ -5298,13 +6371,24 @@ private final class MusicConnectionManager: ObservableObject {
         var seenStoreIDs = Set(seedSongs.compactMap(\.storeID))
         let palettes = DemoSong.library.map(\.colors)
 
+        // Fetch covers concurrently; serial network waits used to hold the entire
+        // catalog back until every image had finished or timed out.
+        let coverTracks = Array(tracks.prefix(maxCount))
+        let artworkByID = await withTaskGroup(of: (String, UIImage?).self) { group in
+            for track in coverTracks {
+                group.addTask { (track.trackID, await ITunesSearchClient.artworkImage(from: track.artworkURL100)) }
+            }
+            var images: [String: UIImage] = [:]
+            for await (id, image) in group { if let image { images[id] = image } }
+            return images
+        }
         for track in tracks {
             guard results.count < maxCount else { break }
             let songKey = normalizedSongKey(title: track.trackName, artist: track.artistName)
             guard seenKeys.insert(songKey).inserted else { continue }
             guard seenStoreIDs.insert(track.trackID).inserted else { continue }
 
-            let artworkImage = await ITunesSearchClient.artworkImage(from: track.artworkURL100)
+            let artworkImage = artworkByID[track.trackID]
             let palette = palettes[(results.count + track.trackName.count) % palettes.count]
             let magicColor = artworkImage?.magicAverageColor ?? UIColor(songPalette: palette)
             results.append(
@@ -5315,6 +6399,7 @@ private final class MusicConnectionManager: ObservableObject {
                     colors: palette,
                     storeID: track.trackID,
                     previewURL: track.previewURL,
+                    artworkURL: track.artworkURL100,
                     artworkImage: artworkImage,
                     backdropImage: artworkImage?.playerBackdropImage,
                     magicColor: Color(uiColor: magicColor),
@@ -5737,8 +6822,10 @@ private struct BadgePhysicsPanel: View {
     @State private var lastCollisionHapticAt: Date = .distantPast
     @State private var isSimulationAwake = true
     @State private var settledFrameCount = 0
+    @Environment(\.playerEconomyMode) private var economyMode
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private let frameRate = Timer.publish(every: 1.0 / 20.0, on: .main, in: .common).autoconnect()
+    private var motionEnabled: Bool { scenePhase == .active && !economyMode && !reduceMotion }
     private let minimumVisualMovement: CGFloat = 1.8
     private let sleepVelocity: CGFloat = 4
     private let gravityStrength: CGFloat = 260
@@ -5753,15 +6840,10 @@ private struct BadgePhysicsPanel: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onAppear {
-                motion.start()
-                resetBadges(in: proxy.size)
-            }
-            .onDisappear {
-                motion.stop()
-            }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active { motion.start() } else { motion.stop() }
+            .onAppear { resetBadges(in: proxy.size) }
+            .onDisappear { motion.stop() }
+            .onChange(of: motionEnabled, initial: true) { _, enabled in
+                if enabled { motion.start() } else { motion.stop() }
             }
             .onChange(of: proxy.size) { _, newSize in
                 resetBadges(in: newSize)
@@ -5769,9 +6851,13 @@ private struct BadgePhysicsPanel: View {
             .onChange(of: panelSongs.map(\.id)) { _, _ in
                 resetBadges(in: proxy.size, force: true)
             }
-            .onReceive(frameRate) { _ in
-                guard scenePhase == .active else { return }
-                stepBadges(in: proxy.size)
+            .task(id: motionEnabled && isSimulationAwake ? proxy.size : nil) {
+                guard motionEnabled, isSimulationAwake else { return }
+                while !Task.isCancelled, isSimulationAwake {
+                    stepBadges(in: proxy.size)
+                    do { try await Task.sleep(for: .milliseconds(50), tolerance: .milliseconds(8)) }
+                    catch { return }
+                }
             }
             .onReceive(motion.$gravity.dropFirst()) { _ in
                 settledFrameCount = 0
@@ -6076,7 +7162,6 @@ private struct BottomNavigationBar: View {
     let nowPlaying: DemoSong
     let isPlaying: Bool
     let isPlaybackLoading: Bool
-    let nextSong: DemoSong?
     let namespace: Namespace.ID
     let isPlayerCardVisible: Bool
     let isDropTargeted: Bool
@@ -6088,10 +7173,10 @@ private struct BottomNavigationBar: View {
     let onMoodSeek: (CGFloat) -> Void
 
     private var pillWidth: CGFloat {
-        let title = isPlaybackLoading ? "歌曲加载中" : (isPlaying ? nowPlaying.title : "FlipMusic")
-        let subtitle = isPlaybackLoading ? "" : (isPlaying ? nowPlaying.artist : "A simple way to listen music")
+        let title = isPlaybackLoading ? "歌曲加载中" : nowPlaying.title
+        let subtitle = isPlaybackLoading ? "" : nowPlaying.artist
         let titleWidth = measuredTextWidth(title, size: 14, weight: .bold)
-        let subtitleWidth = measuredTextWidth(subtitle, size: isPlaying ? 12 : 11, weight: .medium)
+        let subtitleWidth = measuredTextWidth(subtitle, size: 12, weight: .medium)
         let textWidth = max(titleWidth, subtitleWidth)
         let chromeWidth: CGFloat = 11 + 38 + 10 + 8 + 34 + 12
         return min(max(chromeWidth + textWidth + 8, 190), maximumWidth)
@@ -6106,7 +7191,6 @@ private struct BottomNavigationBar: View {
                 isActive: true,
                 namespace: namespace,
                 isPlayerCardVisible: isPlayerCardVisible,
-                nextSong: nextSong,
                 playerPillFrame: $playerPillFrame,
                 action: onPlayerTap,
                 onTogglePlayback: onTogglePlayback,
@@ -6114,7 +7198,6 @@ private struct BottomNavigationBar: View {
                 onNext: onNext,
                 onMoodSeek: onMoodSeek
             )
-            .id(nowPlaying.id)
         }
         .frame(width: pillWidth)
         .scaleEffect(isDropTargeted ? 1.10 : 1)
@@ -6422,8 +7505,48 @@ private struct MusicParticleSpec {
     let hasGlow: Bool
 }
 
-/// Uses the system's active division region; ordinary orientation is never a hinge signal.
+/// Shared cover-color categories for the home wall and Duo classic queue.
+/// Presents the album and queue layout with Duo's settings control.
 private struct FlexPlayerView: View {
+    let songs: [DemoSong]
+    let nowPlaying: DemoSong
+    let isPlaying: Bool
+    let isPlaybackLoading: Bool
+    var divisionFrame: CGRect? = nil
+    let onClose: () -> Void
+    let onTogglePlayback: () -> Void
+    let onSongChange: (DemoSong) -> Void
+
+    var body: some View {
+        GeometryReader { proxy in
+            let insets = proxy.safeAreaInsets
+            ZStack(alignment: .topLeading) {
+                ClassicDuoPlayerView(
+                    songs: songs, nowPlaying: nowPlaying,
+                    isPlaying: isPlaying, isPlaybackLoading: isPlaybackLoading,
+                    divisionFrame: divisionFrame, onClose: onClose,
+                    onTogglePlayback: onTogglePlayback, onSongChange: onSongChange
+                )
+                .accessibilityIdentifier("duo-classic-player")
+
+                Button(action: onClose) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 20, weight: .regular))
+                        .frame(width: 44, height: 44)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("设置")
+                .accessibilityIdentifier("duo-settings")
+                .position(x: proxy.size.width - 50, y: insets.trailing > 44 ? 164 : 56)
+            }
+        }
+        .foregroundStyle(.white)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct ClassicDuoPlayerView: View {
     let songs: [DemoSong]
     let nowPlaying: DemoSong
     let isPlaying: Bool
@@ -6444,13 +7567,18 @@ private struct FlexPlayerView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let layout = DuoPaneLayout(size: proxy.size, division: divisionFrame ?? DuoGeometry.division(in: proxy))
+            // A fully flat Duo reports no horizontal hinge. Keep portrait playback
+            // stacked instead of letting the fallback vertical division split it sideways.
+            let reportedDivision = divisionFrame ?? DuoGeometry.playerDivision(in: proxy)
+            let portraitDivision = CGRect(x: 0, y: proxy.size.height / 2 - 0.5,
+                                          width: proxy.size.width, height: 1)
+            let layout = DuoPaneLayout(size: proxy.size,
+                division: proxy.size.height > proxy.size.width ? portraitDivision : reportedDivision)
             ZStack(alignment: .topLeading) {
-                Color.black
-                if !layout.isBook {
+                nowPlaying.magicColor.ignoresSafeArea()
+                Group {
                     // A sampled-color surface continues beneath the queue. Only the
                     // upper pane contains artwork, fading into that same color.
-                    nowPlaying.magicColor.ignoresSafeArea()
                     SongArtworkLayer(song: nowPlaying)
                         .frame(
                             width: layout.player.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
@@ -6469,6 +7597,13 @@ private struct FlexPlayerView: View {
                                 .init(color: .clear, location: 1)
                             ], startPoint: .top, endPoint: .bottom)
                         }
+                        .mask {
+                            LinearGradient(stops: [
+                                .init(color: .white, location: 0),
+                                .init(color: .white, location: 0.70),
+                                .init(color: .clear, location: 1)
+                            ], startPoint: .leading, endPoint: .trailing)
+                        }
                         .offset(
                             x: layout.player.minX - proxy.safeAreaInsets.leading,
                             y: layout.player.minY - proxy.safeAreaInsets.top
@@ -6476,22 +7611,28 @@ private struct FlexPlayerView: View {
                         .allowsHitTesting(false)
                 }
                 player(isBook: layout.isBook)
+                    // The navigation controls occupy a separate trailing lane.
+                    .padding(.trailing, layout.isBook ? 0 : 72)
                     .frame(width: layout.player.width, height: layout.player.height)
                     .clipped()
                     .offset(x: layout.player.minX, y: layout.player.minY)
-                let queueBottomInset = layout.isBook ? CGFloat.zero : proxy.safeAreaInsets.bottom
+                // The queue viewport reaches the physical bottom in both Duo layouts;
+                // only the floating controls retain the safe-area clearance.
+                let queueBottomInset = proxy.safeAreaInsets.bottom
+                let queueWidth = layout.queue.width + (layout.isBook ? proxy.safeAreaInsets.trailing : 0)
                 queue(
-                    size: CGSize(width: layout.queue.width, height: layout.queue.height + queueBottomInset),
+                    size: CGSize(width: queueWidth, height: layout.queue.height + queueBottomInset),
                     isBook: layout.isBook,
-                    bottomInset: queueBottomInset
+                    bottomInset: queueBottomInset,
+                    headerTrailingInset: 72 + proxy.safeAreaInsets.trailing
                 )
-                    .frame(width: layout.queue.width, height: layout.queue.height + queueBottomInset)
+                    .frame(width: queueWidth, height: layout.queue.height + queueBottomInset)
                     .clipped()
                     .offset(x: layout.queue.minX, y: layout.queue.minY)
             }
 
         }
-        .background(.black)
+        .background(nowPlaying.magicColor.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .coordinateSpace(name: "contentRoot")
     }
@@ -6501,19 +7642,11 @@ private struct FlexPlayerView: View {
             FluidPlayerOverlay(
                 songs: songs.isEmpty ? [nowPlaying] : songs, nowPlaying: nowPlaying,
                 isPlaying: isPlaying, isContentVisible: scenePhase == .active,
-                isLandscape: !isBook, showsBackdrop: isBook, onClose: onClose, onSwipeDismiss: onClose,
+                isLandscape: !isBook, showsBackdrop: false, usesCardChrome: false, onClose: onClose, onSwipeDismiss: onClose,
                 onTogglePlayback: onTogglePlayback, onSongChange: onSongChange
             )
             .accessibilityIdentifier("flex-player-upper")
-            if !isBook {
-                Button(action: onClose) {
-                    Image(systemName: "xmark").font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white).frame(width: 44, height: 44)
-                        .background(.ultraThinMaterial, in: Circle())
-                }
-                .buttonStyle(.plain).padding(10)
-                .accessibilityLabel("退出悬停模式").accessibilityIdentifier("close-flex-player")
-            }
+
         }
     }
 
@@ -6535,66 +7668,146 @@ private struct FlexPlayerView: View {
         .accessibilityIdentifier("flex-song-\(song.id)")
     }
 
-    private func queue(size: CGSize, isBook: Bool, bottomInset: CGFloat) -> some View {
+    private func queue(size: CGSize, isBook: Bool, bottomInset: CGFloat, headerTrailingInset: CGFloat) -> some View {
         ZStack(alignment: .bottom) {
             if songs.isEmpty {
-                ContentUnavailableView("暂无播放队列", systemImage: "music.note.list", description: Text("返回首页，连接音乐并选择歌曲"))
+                ContentUnavailableView("暂无播放队列", systemImage: "music.note.list")
                     .foregroundStyle(.white)
             } else {
-                ScrollView(showsIndicators: false) {
+                Group {
                     if isBook {
-                        let side = max(1, (size.width - 5 * 8) / 4)
-                        HStack(alignment: .top, spacing: 8) {
-                            ForEach(0..<4, id: \.self) { column in
-                                LazyVStack(spacing: 8) {
-                                    ForEach(Array(songs.enumerated()).filter { $0.offset % 4 == column }, id: \.element.id) { item in
-                                        tile(item.element, side: side)
-                                    }
-                                }
-                                .padding(.top, column.isMultiple(of: 2) ? 0 : (side + 8) / 2)
-                            }
-                        }.padding(.horizontal, 8).padding(.top, 70)
+                        ClassicDuoFlowingQueue(songs: songs, active: scenePhase == .active, headerHeight: 112) { song, side in
+                            tile(song, side: side)
+                        }
+                        .frame(width: size.width, height: size.height)
                     } else {
-                        let metrics = DuoQueueMetrics(width: size.width)
-                        LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(0..<((songs.count + 5) / 6), id: \.self) { row in
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(Array(songs.dropFirst(row * 6).prefix(6))) { song in
-                                            tile(song, side: metrics.side)
-                                        }
-                                    }
-
-                                }
-                                .defaultScrollAnchor(row.isMultiple(of: 2) || songs.count - row * 6 < 6 ? .leading : .trailing)
-                                .frame(height: metrics.side)
-                            }
-                        }.padding(.top, 8)
+                        ClassicDuoFlowingQueue(songs: songs, active: scenePhase == .active, axis: .horizontal) { song, side in
+                            tile(song, side: side)
+                        }
+                        .frame(width: size.width, height: size.height)
                     }
-                    Color.clear.frame(height: 85 + bottomInset)
                 }
                 .accessibilityIdentifier("flex-player-queue")
                 if isBook {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(nowPlaying.title).font(.title2.bold()).lineLimit(2)
-                        Text(nowPlaying.artist).font(.subheadline).foregroundStyle(.secondary)
-                        Spacer()
+                    VStack(alignment: .leading, spacing: -6) {
+                        Text(nowPlaying.title)
+                            .font(.system(size: 32, weight: .bold))
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .frame(height: 44, alignment: .leading)
+                        Text(nowPlaying.artist)
+                            .font(.system(size: 20, weight: .regular))
+                            .foregroundStyle(.secondary).lineLimit(1)
+                            .frame(height: 44, alignment: .leading)
                     }
-                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(alignment: .top) {
-                        LinearGradient(colors: [.black, .black.opacity(0)], startPoint: .top, endPoint: .bottom).frame(height: 115)
-                    }
+                    .padding(.leading, 8).padding(.top, 18)
+                    .padding(.trailing, headerTrailingInset)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .allowsHitTesting(false)
                 }
                 BottomNavigationBar(
                     maximumWidth: min(260, max(140, size.width - 24)),
                     nowPlaying: nowPlaying, isPlaying: isPlaying, isPlaybackLoading: isPlaybackLoading,
-                    nextSong: nil, namespace: namespace, isPlayerCardVisible: false, isDropTargeted: false,
+                    namespace: namespace, isPlayerCardVisible: false, isDropTargeted: false,
                     playerPillFrame: $pillFrame, onPlayerTap: onTogglePlayback, onTogglePlayback: onTogglePlayback,
                     onPrevious: { step(-1) }, onNext: { step(1) }, onMoodSeek: { step($0 < 0 ? -1 : 1) }
                 ).padding(.bottom, 12 + bottomInset)
             }
-        }.background(isBook ? Color(red: 0, green: 0.027, blue: 0.098) : .clear)
+        }.background(.clear)
+    }
+}
+
+
+
+/// Recycles only visible covers; a continuous phase prevents a jump at each loop.
+private struct ClassicDuoFlowingQueue<Tile: View>: View {
+    let songs: [DemoSong]
+    let active: Bool
+    var axis: Axis = .vertical
+    var headerHeight: CGFloat = 0
+    @ViewBuilder let tile: (DemoSong, CGFloat) -> Tile
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var distance: CGFloat = 0
+    @State private var manualOffset: CGFloat = 0
+    @State private var dragStart: CGFloat?
+    @State private var resumeAt = Date.distantPast
+    @Environment(\.playerEconomyMode) private var economyMode
+    private var canFlow: Bool { active && !reduceMotion && !economyMode && dragStart == nil }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let horizontal = axis == .horizontal
+            let side = horizontal ? DuoQueueMetrics(width: proxy.size.width).side : max(1, (proxy.size.width - 40) / 4)
+            let stride = side + 8
+            let lanes = horizontal ? max(1, Int(ceil(proxy.size.height / stride))) : 4
+            let slots = Int(ceil((horizontal ? proxy.size.width : proxy.size.height) / stride)) + 2
+            ZStack(alignment: .topLeading) {
+                ForEach(0..<lanes, id: \.self) { column in
+                    if column < songs.count {
+                        let trackCount = (songs.count - 1 - column) / lanes + 1
+                        let phase = distance * (column.isMultiple(of: 2) ? 1 : -0.82)
+                            + manualOffset + (column.isMultiple(of: 2) ? 0 : stride / 2)
+                        let first = Int(floor(-phase / stride))
+                        ForEach(0..<slots, id: \.self) { slot in
+                            let row = first + slot
+                            let index = ((row % trackCount) + trackCount) % trackCount
+                            tile(songs[column + index * lanes], side)
+                                .frame(width: side, height: side)
+                                .position(
+                                    x: horizontal ? CGFloat(row) * stride + phase + side / 2 : 8 + CGFloat(column) * stride + side / 2,
+                                    y: horizontal ? 8 + CGFloat(column) * stride + side / 2 : CGFloat(row) * stride + phase + side / 2)
+                        }
+                    }
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
+            .mask {
+                if horizontal {
+                    Rectangle()
+                } else if headerHeight > 0 {
+                    LinearGradient(stops: [
+                        .init(color: .white.opacity(0.14), location: 0),
+                        .init(color: .white.opacity(0.22), location: min(0.8, max(0, headerHeight - 24) / max(1, proxy.size.height))),
+                        .init(color: .white, location: min(1, (headerHeight + 40) / max(1, proxy.size.height))),
+                        .init(color: .white, location: 1)
+                    ], startPoint: .top, endPoint: .bottom)
+                } else {
+                LinearGradient(stops: [.init(color: .clear, location: 0),
+                                       .init(color: .white, location: min(0.2, 70 / max(1, proxy.size.height))),
+                                       .init(color: .white, location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                }
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(DragGesture(minimumDistance: horizontal ? 8 : 0)
+                .onChanged { value in
+                    if horizontal && abs(value.translation.width) <= abs(value.translation.height) { return }
+                    if dragStart == nil { dragStart = manualOffset }
+                    resumeAt = .distantFuture
+                    manualOffset = (dragStart ?? manualOffset) + (horizontal ? value.translation.width : value.translation.height)
+                }
+                .onEnded { _ in
+                    dragStart = nil
+                    resumeAt = Date().addingTimeInterval(3)
+                })
+            .accessibilityIdentifier(horizontal ? "duo-horizontal-queue" : "duo-flowing-queue")
+        }
+        .task(id: canFlow) {
+            guard canFlow else { return }
+            do {
+                let delay = resumeAt.timeIntervalSinceNow
+                if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+                let clock = ContinuousClock()
+                var lastTick = clock.now
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .milliseconds(50), tolerance: .milliseconds(8))
+                    let now = clock.now
+                    let delta = (now - lastTick).components
+                    distance -= CGFloat(min(0.1, Double(delta.seconds) + Double(delta.attoseconds) / 1e18)) * 11
+                    lastTick = now
+                }
+            } catch { return }
+        }
     }
 }
 
@@ -6610,12 +7823,19 @@ private struct FluidPlayerOverlay: View {
     let isContentVisible: Bool
     let isLandscape: Bool
     var showsBackdrop: Bool = true
+    var usesCardChrome: Bool = true
+    var usesExternalPresentation: Bool = false
     let onClose: () -> Void
     let onSwipeDismiss: () -> Void
     let onTogglePlayback: () -> Void
     let onSongChange: (DemoSong) -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @Environment(\.playerEconomyMode) private var economyMode
+    private var reduceMotion: Bool { accessibilityReduceMotion || economyMode }
+    private var allowsSpatialMotion: Bool {
+        !accessibilityReduceMotion && showsBackdrop && (!economyMode || (usesCardChrome && !isLandscape))
+    }
     @Environment(\.scenePhase) private var scenePhase
     @State private var currentIndex = 0
     @State private var targetIndex: Int?
@@ -6630,12 +7850,15 @@ private struct FluidPlayerOverlay: View {
     @State private var playbackHandoffTask: Task<Void, Never>?
     @State private var spatialMotion = SpatialArtworkMotionObserver()
     @State private var isShareComposerPresented = false
-    @State private var thermalState = ProcessInfo.processInfo.thermalState
 
-    private var transitionDuration: Double { reduceMotion ? 0.22 : 0.56 }
+    private var transitionDuration: Double { reduceMotion ? 0.22 : (usesCardChrome ? 0.34 : 0.56) }
     private var visualsActive: Bool {
         scenePhase == .active && isContentVisible && !isShareComposerPresented
     }
+    private var playbackVisualsActive: Bool {
+        visualsActive && !isSwipeInteracting && !isTransitioning && !isSwipeDismissing
+    }
+
     var body: some View {
         let palette = PlayerPaletteCache.shared.palette(for: currentSong)
 
@@ -6643,61 +7866,47 @@ private struct FluidPlayerOverlay: View {
             let topInset = max(proxy.safeAreaInsets.top, 8)
             ZStack {
                 if showsBackdrop {
-                FluidPlayerBackdrop(
-                    song: currentSong,
-                    isPlaying: isPlaying,
-                    isMotionEnabled: !isTransitioning && !isSwipeInteracting && visualsActive,
-                    detailMotionChannel: spatialMotion.detailChannel,
-                    isLandscape: isLandscape
-                )
-
-                if let targetSong {
-                    FluidPlayerBackdrop(
-                        song: targetSong,
-                        isPlaying: isPlaying,
-                        isMotionEnabled: false,
-                        detailMotionChannel: spatialMotion.detailChannel,
-                        isLandscape: isLandscape
-                    )
-                        .mask {
-                            if reduceMotion {
-                                Rectangle()
-                                    .fill(.white.opacity(transitionProgress))
-                            } else {
-                                FluidSwipeMask(
-                                    size: proxy.size,
-                                    progress: transitionProgress,
-                                    direction: transitionDirection
-                                )
-                            }
+                    ZStack {
+                        if usesCardChrome && !isLandscape {
+                            FluidPlayerBackdrop(song: targetSong ?? currentSong, isLandscape: false,
+                                                motionChannel: spatialMotion.detailChannel, usesCardBackdrop: true)
+                        } else {
+                        ForEach(backdropSongs) { song in
+                            let incoming = song.id != currentSong.id
+                            FluidPlayerBackdrop(
+                                song: song,
+                                isLandscape: isLandscape,
+                                motionChannel: spatialMotion.detailChannel,
+                                usesCardBackdrop: usesCardChrome && !isLandscape
+                            )
+                            .equatable()
+                            .environment(\.playerVisualsActive, playbackVisualsActive && !incoming)
+                            .opacity(incoming ? Double(transitionProgress) : Double(1 - transitionProgress))
+                            .blendMode(.plusLighter)
+                            .transition(.identity)
                         }
+                        }
+                    }
+                    .compositingGroup()
+                .modifier(CardBeatRipples(song: currentSong, active: usesCardChrome && !isLandscape && visualsActive && isPlaying && !accessibilityReduceMotion, economy: economyMode))
                 }
 
-                }
-
-                FluidPlayerPage(
-                    song: currentSong,
-                    isPlaying: isPlaying && visualsActive,
-                    isLandscape: isLandscape,
-                    showsBackdrop: showsBackdrop,
-                    motionChannel: spatialMotion.detailChannel
-                )
-                .environment(\.playerVisualsActive, visualsActive)
-                .offset(x: currentPageOffset(width: proxy.size.width))
-                .opacity(Double(currentPageOpacity))
-
-                if let targetSong {
+                ForEach(backdropSongs) { song in
+                    let incoming = song.id != currentSong.id
                     FluidPlayerPage(
-                        song: targetSong,
-                        isPlaying: isPlaying && visualsActive,
+                        song: song,
+                        isPlaying: !incoming && isPlaying && playbackVisualsActive && !economyMode,
                         isLandscape: isLandscape,
                         showsBackdrop: showsBackdrop,
                         motionChannel: spatialMotion.detailChannel
                     )
-                    .environment(\.playerVisualsActive, visualsActive)
-                    .offset(x: targetPageOffset(width: proxy.size.width))
-                    .opacity(Double(targetPageOpacity))
-                    .allowsHitTesting(false)
+                    .equatable()
+                    .environment(\.playerVisualsActive, !incoming && playbackVisualsActive)
+                    .offset(x: incoming ? targetPageOffset(width: proxy.size.width) : currentPageOffset(width: proxy.size.width))
+                    .opacity(Double(incoming ? targetPageOpacity : currentPageOpacity))
+                    .allowsHitTesting(!incoming)
+                    .accessibilityHidden(incoming)
+                    .transition(.identity)
                 }
 
                 if !isPlaying {
@@ -6734,7 +7943,7 @@ private struct FluidPlayerOverlay: View {
                                 .font(.headline.weight(.bold))
                                 .foregroundStyle(palette.primaryText)
                                 .frame(width: 44, height: 44)
-                                .liquidGlassSurface(cornerRadius: 22, isInteractive: true)
+                                .background(.black.opacity(0.30), in: Circle())
                         }
                         .frame(width: 64, height: 64)
                         .contentShape(Rectangle())
@@ -6751,7 +7960,7 @@ private struct FluidPlayerOverlay: View {
                             .font(.headline.weight(.bold))
                             .foregroundStyle(palette.primaryText)
                             .frame(width: 44, height: 44)
-                            .liquidGlassSurface(cornerRadius: 22, isInteractive: true)
+                            .background(.black.opacity(0.30), in: Circle())
                     }
                     .frame(width: 64, height: 64)
                     .contentShape(Rectangle())
@@ -6765,63 +7974,22 @@ private struct FluidPlayerOverlay: View {
             .background(.clear)
             .contentShape(Rectangle())
         }
-        .clipShape(RoundedRectangle(cornerRadius: isLandscape ? 0 : 24, style: .continuous))
-        .background {
-            if isLandscape == false {
-                PlayerCardGlassAura(song: currentSong)
-            }
-        }
+        .clipShape(RoundedRectangle(cornerRadius: isLandscape || !showsBackdrop || !usesCardChrome ? 0 : 24, style: .continuous))
         .overlay {
-            if isLandscape == false {
-                PlayerCardMotionChrome(
-                    song: currentSong,
-                    motionChannel: spatialMotion.detailChannel,
-                    reduceMotion: reduceMotion
-                )
-                .allowsHitTesting(false)
-            }
-        }
-        .overlay {
-            if isLandscape == false {
-                RoundedRectangle(cornerRadius: 23, style: .continuous)
-                    .inset(by: 2.2)
-                    .stroke(.white.opacity(0.10), lineWidth: 0.8)
-                    .blur(radius: 0.25)
+            if !isLandscape && showsBackdrop && usesCardChrome {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(.white.opacity(0.26), lineWidth: 0.8)
                     .allowsHitTesting(false)
             }
         }
-        .modifier(PlayerConditionalCompositingGroup(isEnabled: isLandscape == false))
-        .modifier(
-            PlayerCardSpatialTransform(
-                motionChannel: spatialMotion.transformChannel,
-                reduceMotion: reduceMotion,
-                dragOffset: dragOffset,
-                transitionProgress: transitionProgress,
-                transitionDirection: transitionDirection,
-                isTransitioning: isTransitioning,
-                isEnabled: isLandscape == false
-            )
-        )
+        .modifier(PlayerCardTilt(channel: spatialMotion.detailChannel, enabled: usesCardChrome && showsBackdrop && !isLandscape && allowsSpatialMotion))
         .offset(x: dragOffset * 0.12)
         .offset(y: verticalDragOffset)
-        .opacity(isContentVisible ? verticalSwipeOpacity : 0)
-        .scaleEffect(isContentVisible ? 1 : 0.985)
-        .animation(.easeOut(duration: 0.18), value: isContentVisible)
-        .shadow(
-            color: palette.accent.opacity(isLandscape ? 0 : 0.08),
-            radius: 22,
-            x: 0,
-            y: 12
-        )
-        .shadow(
-            color: .black.opacity(isLandscape ? 0 : 0.48),
-            radius: 28,
-            x: 0,
-            y: 18
-        )
+        .opacity(usesExternalPresentation || isContentVisible ? verticalSwipeOpacity : 0)
+        .scaleEffect(usesExternalPresentation || isContentVisible ? 1 : 0.985)
+        .animation(usesExternalPresentation ? nil : .easeOut(duration: 0.18), value: isContentVisible)
         .onAppear {
-            thermalState = ProcessInfo.processInfo.thermalState
-            spatialMotion.updateThermalState(thermalState)
+            spatialMotion.updateThermalState(ProcessInfo.processInfo.thermalState)
             syncCurrentIndex()
             preloadNearbyArtwork()
             updateSpatialMotionActivity()
@@ -6837,8 +8005,9 @@ private struct FluidPlayerOverlay: View {
             isSwipeInteracting = false
             spatialMotion.stop()
         }
-        .onChange(of: reduceMotion) { _, isReduced in
-            updateSpatialMotionActivity()
+        .onChange(of: allowsSpatialMotion) { _, allowed in
+            if allowed { updateSpatialMotionActivity() }
+            else { spatialMotion.stop() }
         }
         .onChange(of: scenePhase) { _, phase in
             updateSpatialMotionActivity()
@@ -6850,8 +8019,7 @@ private struct FluidPlayerOverlay: View {
             updateSpatialMotionActivity()
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
-            thermalState = ProcessInfo.processInfo.thermalState
-            spatialMotion.updateThermalState(thermalState)
+            spatialMotion.updateThermalState(ProcessInfo.processInfo.thermalState)
         }
         .sheet(isPresented: $isShareComposerPresented) {
             NowPlayingShareSheet(song: currentSong)
@@ -6864,8 +8032,8 @@ private struct FluidPlayerOverlay: View {
     }
 
     private func updateSpatialMotionActivity() {
-        if visualsActive && !reduceMotion && !isSwipeInteracting && !isTransitioning && !isSwipeDismissing {
-            spatialMotion.start()
+        if playbackVisualsActive && allowsSpatialMotion {
+            spatialMotion.start(recenterWhenStill: usesCardChrome && !isLandscape)
         } else {
             spatialMotion.pause()
         }
@@ -6880,6 +8048,12 @@ private struct FluidPlayerOverlay: View {
             return nowPlaying
         }
         return songs[currentIndex]
+    }
+
+    // Keep the incoming artwork mounted when it becomes the current song.
+    private var backdropSongs: [DemoSong] {
+        if let targetSong, targetSong.id != currentSong.id { return [currentSong, targetSong] }
+        return [currentSong]
     }
 
     private var targetSong: DemoSong? {
@@ -6944,7 +8118,9 @@ private struct FluidPlayerOverlay: View {
                 }
             }
             .onEnded { value in
-                defer { swipeAxis = nil }
+                defer {
+                    swipeAxis = nil
+                }
                 guard !isTransitioning, !isSwipeDismissing else { return }
                 guard let resolvedAxis = swipeAxis else {
                     resumeSwipeMotionIfNeeded()
@@ -7101,8 +8277,8 @@ private struct FluidPlayerOverlay: View {
 
     private func preloadNearbyArtwork() {
         guard songs.indices.contains(currentIndex) else { return }
-        let lower = max(0, currentIndex - 2)
-        let upper = min(songs.count - 1, currentIndex + 4)
+        let lower = max(0, currentIndex - 1)
+        let upper = min(songs.count - 1, currentIndex + 2)
         PlayerArtworkWarmupCache.shared.preload(songs: Array(songs[lower...upper]))
     }
 }
@@ -7126,395 +8302,280 @@ private struct FluidSwipeMask: View {
     }
 }
 
-private struct PlayerConditionalCompositingGroup: ViewModifier {
-    let isEnabled: Bool
+private struct CardWaveTiming {
+    var position: Double
+    var sampledAt: Date
+    var bpm: Float
+    var interval: Double
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isEnabled {
-            content.compositingGroup()
-        } else {
-            content
+    // Six floats per active wave. These values are uniform across the card.
+    func packets(at date: Date) -> [Float] {
+        let seconds = Float(position + max(0, date.timeIntervalSince(sampledAt)))
+        let beatPeriod = 60 / max(1, bpm)
+        let period = beatPeriod * max(1, ceil(1.40 / beatPeriod))
+        let beat = floor(seconds / period)
+        var values: [Float] = []
+        values.reserveCapacity(66)
+        func smooth(_ low: Float, _ high: Float, _ value: Float) -> Float {
+            let t = min(1, max(0, (value - low) / (high - low)))
+            return t * t * (3 - 2 * t)
         }
-    }
-}
-
-private struct PlayerCardSpatialTransform: ViewModifier {
-    let motionChannel: SpatialMotionChannel
-    let reduceMotion: Bool
-    let dragOffset: CGFloat
-    let transitionProgress: CGFloat
-    let transitionDirection: CGFloat
-    let isTransitioning: Bool
-    let isEnabled: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isEnabled {
-            content.modifier(
-                ActivePlayerCardSpatialTransform(
-                    motionChannel: motionChannel,
-                    reduceMotion: reduceMotion,
-                    dragOffset: dragOffset,
-                    transitionProgress: transitionProgress,
-                    transitionDirection: transitionDirection,
-                    isTransitioning: isTransitioning
-                )
-            )
-        } else {
-            content
+        for i in 0..<11 {
+            let index = beat - Float(i)
+            let age = (seconds - index * period) * 0.235
+            guard index >= 0, age < 3.25 else { break }
+            let fade = 1 - smooth(2.65, 3.25, age)
+            values.append(0.5 + 0.13 * sin(index * 2.4))
+            values.append(age * 0.48)
+            values.append(age * 0.35)
+            values.append(1 / (0.085 + age * 0.038))
+            values.append(fade * exp(-0.53 * age) * smooth(0, 0.25, age))
+            values.append(fade * 0.90 * exp(-0.68 * age) * smooth(0.12, 0.40, age))
         }
+        return values
+    }
+
+}
+
+private struct CardWaveTimingKey: EnvironmentKey {
+    static let defaultValue: CardWaveTiming? = nil
+}
+
+private extension EnvironmentValues {
+    var cardWaveTiming: CardWaveTiming? {
+        get { self[CardWaveTimingKey.self] }
+        set { self[CardWaveTimingKey.self] = newValue }
     }
 }
 
-private struct ActivePlayerCardSpatialTransform: ViewModifier {
-    @ObservedObject var motionChannel: SpatialMotionChannel
-    let reduceMotion: Bool
-    let dragOffset: CGFloat
-    let transitionProgress: CGFloat
-    let transitionDirection: CGFloat
-    let isTransitioning: Bool
-
-    func body(content: Content) -> some View {
-        let parallax = reduceMotion ? CGSize.zero : motionChannel.parallax
-        let motionAngle = Double(parallax.width) * 11
-        let normalizedDrag = max(-1, min(1, dragOffset / 110))
-        let dragAngle = reduceMotion ? 0 : -Double(normalizedDrag) * 8
-        let transitionArc = sin(Double(transitionProgress) * .pi)
-        let dragHandoff = dragAngle * Double(1 - transitionProgress)
-        let transitionAngle = isTransitioning
-            ? -Double(transitionDirection) * 7 * transitionArc
-            : 0
-        let flipAngle = reduceMotion ? 0 : motionAngle + dragHandoff + transitionAngle
-        let depthScale = reduceMotion || !isTransitioning
-            ? CGFloat(1)
-            : 1 - CGFloat(transitionArc) * 0.035
-
-        content
-            .rotation3DEffect(
-                .degrees(flipAngle),
-                axis: (x: 0, y: 1, z: 0),
-                anchor: .center,
-                perspective: 0.72
-            )
-            .scaleEffect(depthScale)
-    }
-}
-
-private struct PlayerCardMotionChrome: View {
+private struct CardBeatRipples: ViewModifier {
     let song: DemoSong
-    @ObservedObject var motionChannel: SpatialMotionChannel
-    let reduceMotion: Bool
+    let active: Bool
+    let economy: Bool
+    @State private var bpm = 0
+    @State private var position = 0.0
+    @State private var sampledAt = Date()
 
-    var body: some View {
-        let parallax = reduceMotion ? CGSize.zero : motionChannel.parallax
-        let highlightAngle = Angle.degrees(Double(parallax.width * 28 + parallax.height * 16))
-        let palette = PlayerPaletteCache.shared.palette(for: song)
-
-        ZStack {
-            PlayerCardGlassSheen(song: song, highlightAngle: highlightAngle)
-
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(
-                    AngularGradient(
-                        colors: [
-                            .white.opacity(0.76),
-                            palette.accent.opacity(0.50),
-                            .white.opacity(0.10),
-                            .white.opacity(0.38),
-                            palette.accent.opacity(0.34),
-                            .white.opacity(0.76)
-                        ],
-                        center: .center,
-                        angle: highlightAngle
-                    ),
-                    lineWidth: 1.4
-                )
-                .padding(0.7)
-                .blendMode(.screen)
-        }
-    }
-}
-
-private struct PlayerCardDiffuseLight: View {
-    let song: DemoSong
-    let palette: PlayerImmersivePalette
-    let parallax: CGSize
-    let reduceMotion: Bool
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 12.0, paused: reduceMotion)) { timeline in
-            let time = timeline.date.timeIntervalSinceReferenceDate
-            let firstProgress = reduceMotion ? 0 : (sin(time * .pi / 6.4 - .pi / 2) + 1) / 2
-            let secondProgress = reduceMotion ? 0 : (sin(time * .pi / 7.2 - .pi / 2) + 1) / 2
-
-            GeometryReader { proxy in
-                let width = max(proxy.size.width, 1)
-                let height = max(proxy.size.height, 1)
-                let secondaryColor = song.colors.dropFirst().first ?? palette.accent
-
-                ZStack {
-                LinearGradient(
-                    stops: [
-                        .init(color: song.magicColor.opacity(0.12), location: 0.00),
-                        .init(color: palette.accent.opacity(0.075), location: 0.38),
-                        .init(color: secondaryColor.opacity(0.085), location: 0.68),
-                        .init(color: .clear, location: 1.00)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-
-                PlayerDiffuseTexture(
-                    size: CGSize(width: width * 1.16, height: height * 0.62),
-                    endRadius: width * 0.56,
-                    stops: [
-                        .init(color: .white.opacity(0.10), location: 0.00),
-                        .init(color: palette.primaryText.opacity(0.17), location: 0.16),
-                        .init(color: song.magicColor.opacity(0.22), location: 0.40),
-                        .init(color: secondaryColor.opacity(0.11), location: 0.69),
-                        .init(color: .clear, location: 1.00)
-                    ],
-                    blurRadius: 34
-                )
-                    .equatable()
-                    .position(
-                        x: width * 0.24 + parallax.width * 30,
-                        y: height * 0.36 + parallax.height * 22
-                    )
-                    .offset(
-                        x: width * (-0.05 + CGFloat(firstProgress) * 0.12),
-                        y: height * (-0.018 + CGFloat(firstProgress) * 0.043)
-                    )
-                    .scaleEffect(0.96 + CGFloat(firstProgress) * 0.10)
-
-                PlayerDiffuseTexture(
-                    size: CGSize(width: width * 0.94, height: height * 0.56),
-                    endRadius: width * 0.48,
-                    stops: [
-                        .init(color: secondaryColor.opacity(0.18), location: 0.00),
-                        .init(color: palette.accent.opacity(0.16), location: 0.34),
-                        .init(color: song.magicColor.opacity(0.075), location: 0.66),
-                        .init(color: .clear, location: 1.00)
-                    ],
-                    blurRadius: 40
-                )
-                    .equatable()
-                    .position(
-                        x: width * 0.78 - parallax.width * 25,
-                        y: height * 0.46 - parallax.height * 18
-                    )
-                    .offset(
-                        x: width * (0.05 - CGFloat(secondProgress) * 0.11),
-                        y: height * (0.025 - CGFloat(secondProgress) * 0.045)
-                    )
-                    .scaleEffect(1.05 - CGFloat(secondProgress) * 0.10)
+    func body(content: Content) -> some View {
+        let albumTint = song.magicColor
+        let timing = CardWaveTiming(position: position, sampledAt: sampledAt,
+                                    bpm: Float(bpm > 0 ? bpm : 72), interval: economy ? 1.0 / 15 : 1.0 / 30)
+        return content.environment(\.cardWaveTiming, active ? timing : nil).overlay {
+            if active {
+                TimelineView(.animation(minimumInterval: economy ? 1.0 / 15 : 1.0 / 30)) { frame in
+                    let packets = timing.packets(at: frame.date)
+                    GeometryReader { proxy in
+                        Rectangle().fill(ShaderLibrary.cardWaterWave(
+                            .float2(proxy.size), .floatArray(packets), .color(albumTint)))
+                    }
                 }
-                .blendMode(.screen)
-                .mask {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.00),
-                            .init(color: .clear, location: 0.20),
-                            .init(color: .white.opacity(0.28), location: 0.30),
-                            .init(color: .white, location: 0.43),
-                            .init(color: .white, location: 0.58),
-                            .init(color: .white.opacity(0.62), location: 0.68),
-                            .init(color: .white.opacity(0.16), location: 0.78),
-                            .init(color: .clear, location: 0.88)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
+                .allowsHitTesting(false)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .task(id: active ? song.id : nil) {
+            bpm = song.mediaItem?.beatsPerMinute ?? 0
+            guard active else { return }
+            position = 0
+            sampledAt = Date()
+            let player = MPMusicPlayerController.systemMusicPlayer
+            while !Task.isCancelled {
+                let item = player.nowPlayingItem
+                let matches = item.map { current in
+                    (current.persistentID != 0 && current.persistentID == song.mediaItem?.persistentID)
+                    || (song.storeID != nil && current.playbackStoreID == song.storeID)
+                    || (current.title == song.title && current.artist == song.artist)
+                } ?? false
+                let metadataBPM = matches ? (item?.beatsPerMinute ?? 0) : 0
+                bpm = metadataBPM > 0 ? metadataBPM : (song.mediaItem?.beatsPerMinute ?? 0)
+                let seconds = player.currentPlaybackTime
+                if matches && seconds.isFinite && seconds > 0 {
+                    position = seconds
+                    sampledAt = Date()
+                }
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            }
+        }
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
-private struct PlayerDiffuseTexture: View, Equatable {
-    let size: CGSize
-    let endRadius: CGFloat
-    let stops: [Gradient.Stop]
-    let blurRadius: CGFloat
+private struct PlayerCardTilt: ViewModifier {
+    @ObservedObject var channel: SpatialMotionChannel
+    let enabled: Bool
 
-    var body: some View {
-        Ellipse()
-            .fill(
-                RadialGradient(
-                    stops: stops,
-                    center: .center,
-                    startRadius: 0,
-                    endRadius: endRadius
-                )
-            )
-            .frame(width: size.width, height: size.height)
-            .blur(radius: blurRadius)
-            .padding(blurRadius * 3)
-            .drawingGroup(opaque: false, colorMode: .nonLinear)
+    func body(content: Content) -> some View {
+        let tilt = enabled ? channel.parallax : .zero
+        content
+            .rotation3DEffect(.degrees(-Double(tilt.height) * 12), axis: (x: 1, y: 0, z: 0), perspective: 0.65)
+            .rotation3DEffect(.degrees(Double(tilt.width) * 16), axis: (x: 0, y: 1, z: 0), perspective: 0.65)
+            .animation(.easeOut(duration: tilt == .zero ? 0.48 : 0.15), value: tilt)
     }
 }
 
-private struct MotionDrivenPlayerArtwork: View {
+private struct SpatialCardCover: View {
     let song: DemoSong
-    @ObservedObject var motionChannel: SpatialMotionChannel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var channel: SpatialMotionChannel
+    @ObservedObject var token: PlayerArtworkRevisionToken
+    @Environment(\.cardWaveTiming) private var waveTiming
+    @State private var depth: UIImage?
+
+    @State private var displayed: UIImage?
+    private static let covers: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 12
+        return cache
+    }()
+
+    nonisolated private static let maskContext = CIContext(options: [.cacheIntermediates: false])
+
+    private func hasOpaquePixels(_ image: UIImage) -> Bool {
+        switch image.cgImage?.alphaInfo {
+        case CGImageAlphaInfo.none?, .noneSkipFirst?, .noneSkipLast?: return true
+        default: return false
+        }
+    }
+
+    private static let maps = NSCache<NSString, UIImage>()
 
     var body: some View {
-        let parallax = reduceMotion ? CGSize.zero : motionChannel.parallax
-
-        SongArtworkLayer(song: song)
-            .scaleEffect(1.05)
-            .offset(x: parallax.width * 7, y: parallax.height * 5)
-            .saturation(1.13)
-            .contrast(1.075)
-            .brightness(0.008)
+        let tilt = channel.parallax
+        let source = PlayerArtworkWarmupCache.shared.artwork(for: song) ?? song.artworkImage
+        let key = "\(song.id)|\(song.artworkURL ?? "")|\(token.revision)"
+        let artworkKey = (song.title + "\u{1f}" + song.artist + "\u{1f}" + (song.artworkURL ?? song.storeID ?? String(song.id))) as NSString
+        let available = source ?? Self.covers.object(forKey: artworkKey)
+        let visible = displayed ?? available
+        ZStack {
+            if let visible {
+                Image(uiImage: visible)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .overlay {
+                        if let depth, tilt != .zero || !hasOpaquePixels(visible) {
+                            GeometryReader { proxy in
+                                Image(uiImage: visible).resizable().scaledToFill()
+                                    .frame(width: proxy.size.width, height: proxy.size.height)
+                                    .mask {
+                                        Image(uiImage: depth).resizable().scaledToFill()
+                                            .frame(width: proxy.size.width, height: proxy.size.height)
+                                    }
+                                    .offset(x: tilt.width * 8, y: tilt.height * 7)
+                            }
+                        }
+                    }
+            }
+        }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
-            .mask {
-                LinearGradient(
-                    gradient: Gradient(stops: [
-                        .init(color: .white, location: 0.00),
-                        .init(color: .white, location: 0.62),
-                        .init(color: .white.opacity(0.82), location: 0.72),
-                        .init(color: .white.opacity(0.46), location: 0.86),
-                        .init(color: .white.opacity(0.16), location: 0.95),
-                        .init(color: .clear, location: 1.00)
-                    ]),
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+            .overlay {
+                if let visible, let timing = waveTiming {
+                    GeometryReader { proxy in
+                        TimelineView(.animation(minimumInterval: timing.interval)) { frame in
+                            let packets = timing.packets(at: frame.date)
+                            Image(uiImage: visible).resizable().scaledToFill()
+                                .frame(width: proxy.size.width, height: proxy.size.height)
+                                .clipped()
+                                .layerEffect(ShaderLibrary.coverWaveRefraction(
+                                    .float2(proxy.size), .floatArray(packets)),
+                                    maxSampleOffset: CGSize(width: 7, height: 7))
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .scaleEffect(1.08)
+            .offset(x: -tilt.width * 4, y: -tilt.height * 3)
+            .task(id: key) {
+                PlayerArtworkWarmupCache.shared.preload(songs: [song])
+                var image = available
+                if image == nil, let raw = song.artworkURL, let url = URL(string: raw),
+                   let (data, _) = try? await URLSession.shared.data(from: url) {
+                    image = UIImage(data: data)
+                }
+                guard !Task.isCancelled, let image else { return }
+                if displayed !== image { depth = nil }
+                displayed = image
+                Self.covers.setObject(image, forKey: artworkKey)
+                if let cached = Self.maps.object(forKey: key as NSString) {
+                    depth = cached
+                    return
+                }
+                guard let thumbnail = await image.byPreparingThumbnail(ofSize: CGSize(width: 512, height: 512)),
+                      let cg = thumbnail.cgImage else { return }
+                let map = await Task.detached(priority: .utility) { () -> CGImage? in
+                    let request = VNGenerateForegroundInstanceMaskRequest()
+                    let handler = VNImageRequestHandler(cgImage: cg)
+                    guard (try? handler.perform([request])) != nil, let result = request.results?.first,
+                          !result.allInstances.isEmpty,
+                          let buffer = try? result.generateScaledMaskForImage(forInstances: result.allInstances, from: handler)
+                    else { return nil }
+                    let mask = CIImage(cvPixelBuffer: buffer)
+                    let soft = mask.clampedToExtent().applyingGaussianBlur(sigma: 5)
+                    let alphaMask = soft.applyingFilter("CIMaskToAlpha")
+                    return Self.maskContext.createCGImage(alphaMask, from: mask.extent)
+                }.value
+                guard !Task.isCancelled, let map else { return }
+                let ready = UIImage(cgImage: map)
+                Self.maps.countLimit = 12
+                Self.maps.setObject(ready, forKey: key as NSString)
+                depth = ready
             }
     }
 }
 
-private struct FluidPlayerBackdrop: View {
+private struct FluidPlayerBackdrop: View, Equatable {
     let song: DemoSong
-    let isPlaying: Bool
-    let isMotionEnabled: Bool
-    let detailMotionChannel: SpatialMotionChannel
     let isLandscape: Bool
+    let motionChannel: SpatialMotionChannel
+    let usesCardBackdrop: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.song.hasSamePlaybackPresentation(as: rhs.song)
+            && lhs.motionChannel === rhs.motionChannel
+            && lhs.isLandscape == rhs.isLandscape
+            && lhs.usesCardBackdrop == rhs.usesCardBackdrop
+    }
 
     var body: some View {
         let palette = PlayerPaletteCache.shared.palette(for: song)
 
         GeometryReader { proxy in
-            let artworkHeight = proxy.size.height * 0.70
-
             ZStack(alignment: .topLeading) {
-                MotionDrivenPlayerArtwork(song: song, motionChannel: detailMotionChannel)
-                    .frame(width: proxy.size.width, height: artworkHeight)
+                if usesCardBackdrop {
+                    LinearGradient(stops: [
+                        .init(color: palette.backgroundTop.opacity(0.90), location: 0.50),
+                        .init(color: palette.backgroundTop.opacity(0.67), location: 1)
+                    ], startPoint: .top, endPoint: .bottom)
+                }
+
+                Group {
+                    if usesCardBackdrop {
+                        SpatialCardCover(song: song, channel: motionChannel,
+                                         token: PlayerArtworkWarmupCache.shared.token(for: song.id))
+                    } else {
+                        SongArtworkLayer(song: song)
+                    }
+                }
+                    .frame(width: proxy.size.width, height: proxy.size.height * 0.72)
+                    .clipped()
                     .opacity(isLandscape ? 0.14 : 1)
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .white, location: 0),
+                            .init(color: .white, location: 0.62),
+                            .init(color: .clear, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                    }
 
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
+                LinearGradient(stops: [
+                    .init(color: .clear, location: 0.36),
+                    .init(color: palette.backgroundMiddle.opacity(0.30), location: 0.62),
+                    .init(color: palette.backgroundBottom.opacity(usesCardBackdrop ? 0.48 : 0.92), location: 1)
+                ], startPoint: .top, endPoint: .bottom)
 
-                    Rectangle()
-                        .fill(.ultraThinMaterial)
-                        .overlay {
-                            Color.black
-                                .opacity(0.54)
-                        }
-                        .overlay {
-                            LinearGradient(
-                                stops: [
-                                    .init(color: song.magicColor.opacity(0.24), location: 0.00),
-                                    .init(color: palette.accent.opacity(0.17), location: 0.34),
-                                    .init(color: song.magicColor.opacity(0.12), location: 0.64),
-                                    .init(color: .black.opacity(0.10), location: 1.00)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        }
-                        .overlay {
-                            RadialGradient(
-                                colors: [
-                                    palette.accent.opacity(0.16),
-                                    song.magicColor.opacity(0.08),
-                                    .clear
-                                ],
-                                center: UnitPoint(x: 0.72, y: 0.20),
-                                startRadius: 0,
-                                endRadius: proxy.size.width * 0.78
-                            )
-                            .blendMode(.screen)
-                        }
-                        .overlay {
-                            LinearGradient(
-                                colors: [
-                                    .white.opacity(0.065),
-                                    palette.accent.opacity(0.16),
-                                    .white.opacity(0.050),
-                                    .black.opacity(0.04)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                            .blendMode(.screen)
-                        }
-                        .mask {
-                            LinearGradient(
-                                gradient: Gradient(stops: [
-                                    .init(color: .clear, location: 0.00),
-                                    .init(color: .white.opacity(0.10), location: 0.12),
-                                    .init(color: .white.opacity(0.38), location: 0.32),
-                                    .init(color: .white.opacity(0.72), location: 0.50),
-                                    .init(color: .white.opacity(0.94), location: 0.66),
-                                    .init(color: .white, location: 0.78),
-                                    .init(color: .white, location: 1.00)
-                                ]),
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        }
-                        .frame(height: proxy.size.height * 0.60)
-                }
-
-                PlayerCardDiffuseLight(
-                    song: song,
-                    palette: palette,
-                    parallax: .zero,
-                    reduceMotion: true
-                )
-
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.00),
-                            .init(color: .black.opacity(0.07), location: 0.22),
-                            .init(color: .black.opacity(0.16), location: 0.48),
-                            .init(color: .black.opacity(0.25), location: 0.72),
-                            .init(color: .black.opacity(0.31), location: 1.00)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: proxy.size.height * 0.45)
-                    .allowsHitTesting(false)
-                }
             }
             .clipped()
         }
-    }
-}
-
-private struct MotionDrivenPlayerDiffuseLight: View {
-    let song: DemoSong
-    let palette: PlayerImmersivePalette
-    @ObservedObject var motionChannel: SpatialMotionChannel
-    let isMotionEnabled: Bool
-
-    var body: some View {
-        PlayerCardDiffuseLight(
-            song: song,
-            palette: palette,
-            parallax: isMotionEnabled ? motionChannel.parallax : .zero,
-            reduceMotion: !isMotionEnabled
-        )
     }
 }
 
@@ -7664,60 +8725,6 @@ private struct PlayerWaveCapsuleTexture: View, Equatable {
             .padding(blurRadius * scale * 3)
             .drawingGroup(opaque: false, colorMode: .nonLinear)
             .scaleEffect(1 / scale)
-    }
-}
-
-private struct PlayerCardGlassSheen: View {
-    let song: DemoSong
-    let highlightAngle: Angle
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-
-        ZStack {
-            shape
-                .inset(by: 1.2)
-                .stroke(
-                    AngularGradient(
-                        colors: [
-                            .white.opacity(0.72),
-                            .white.opacity(0.10),
-                            song.magicColor.opacity(0.46),
-                            .white.opacity(0.06),
-                            .white.opacity(0.38),
-                            .white.opacity(0.72)
-                        ],
-                        center: .center,
-                        angle: highlightAngle
-                    ),
-                    lineWidth: 1.1
-                )
-                .blendMode(.screen)
-
-            shape
-                .inset(by: 3.2)
-                .stroke(.white.opacity(0.075), lineWidth: 0.7)
-        }
-        .clipShape(shape)
-    }
-}
-
-private struct PlayerCardGlassAura: View {
-    let song: DemoSong
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 25, style: .continuous)
-                .stroke(.white.opacity(0.14), lineWidth: 3)
-                .blur(radius: 10)
-
-            RoundedRectangle(cornerRadius: 25, style: .continuous)
-                .stroke(song.magicColor.opacity(0.23), lineWidth: 9)
-                .blur(radius: 24)
-        }
-        .padding(-7)
-        .opacity(0.82)
-        .allowsHitTesting(false)
     }
 }
 
@@ -8066,15 +9073,12 @@ private final class SpatialMotionChannel: ObservableObject {
 
 @MainActor
 private final class SpatialArtworkMotionObserver {
-    let transformChannel = SpatialMotionChannel()
     let detailChannel = SpatialMotionChannel()
 
     private let manager = CMMotionManager()
     private var baseline: CMAcceleration?
     private var smoothed = CGSize.zero
-    private var lastTransformPublished = CGSize.zero
     private var lastDetailPublished = CGSize.zero
-    private var lastTransformPublishTime = Date.distantPast
     private var lastDetailPublishTime = Date.distantPast
     private var thermalState = ProcessInfo.processInfo.thermalState
 
@@ -8085,10 +9089,6 @@ private final class SpatialArtworkMotionObserver {
         case .critical: return 1.0 / 6.0
         @unknown default: return 1.0 / 10.0
         }
-    }
-
-    private var transformPublishInterval: TimeInterval {
-        motionUpdateInterval
     }
 
     private var detailPublishInterval: TimeInterval {
@@ -8107,7 +9107,7 @@ private final class SpatialArtworkMotionObserver {
         }
     }
 
-    func start() {
+    func start(recenterWhenStill: Bool) {
 #if DEBUG
         if let rawVector = ProcessInfo.processInfo.environment["FLIPMUSIC_SPATIAL_TEST_VECTOR"] {
             let components = rawVector.split(separator: ",").compactMap { Double($0) }
@@ -8116,7 +9116,6 @@ private final class SpatialArtworkMotionObserver {
                     width: max(-1, min(1, components[0])),
                     height: max(-1, min(1, components[1]))
                 )
-                transformChannel.parallax = testParallax
                 detailChannel.parallax = testParallax
                 return
             }
@@ -8124,10 +9123,29 @@ private final class SpatialArtworkMotionObserver {
 #endif
         guard manager.isDeviceMotionAvailable, manager.isDeviceMotionActive == false else { return }
         baseline = nil
-        smoothed = transformChannel.parallax
+        smoothed = detailChannel.parallax
         manager.deviceMotionUpdateInterval = motionUpdateInterval
+        var lastRotation: TimeInterval?
         manager.startDeviceMotionUpdates(to: .main) { [weak self] deviceMotion, _ in
-            guard let self, let gravity = deviceMotion?.gravity else { return }
+            guard let self, let motion = deviceMotion else { return }
+            let gravity = motion.gravity
+            if recenterWhenStill {
+                let rate = motion.rotationRate
+                let speedSquared = rate.x * rate.x + rate.y * rate.y + rate.z * rate.z
+                if lastRotation == nil || speedSquared > 0.055 * 0.055 {
+                    lastRotation = motion.timestamp
+                }
+                if let lastRotation, motion.timestamp - lastRotation >= 0.35 {
+                    // Adopt the held pose as neutral for the next movement.
+                    baseline = gravity
+                    smoothed = .zero
+                    if lastDetailPublished != .zero {
+                        lastDetailPublished = .zero
+                        detailChannel.parallax = .zero
+                    }
+                    return
+                }
+            }
             if baseline == nil {
                 baseline = gravity
                 return
@@ -8136,7 +9154,7 @@ private final class SpatialArtworkMotionObserver {
 
             let target = CGSize(
                 width: max(-1, min(1, (gravity.x - baseline.x) * 3.6)),
-                height: max(-1, min(1, (gravity.y - baseline.y) * 3.6))
+                height: max(-1, min(1, (gravity.y * baseline.z - gravity.z * baseline.y) * 3.6))
             )
             smoothed = CGSize(
                 width: smoothed.width * 0.90 + target.width * 0.10,
@@ -8144,17 +9162,6 @@ private final class SpatialArtworkMotionObserver {
             )
 
             let now = Date()
-            let transformDelta = max(
-                abs(smoothed.width - lastTransformPublished.width),
-                abs(smoothed.height - lastTransformPublished.height)
-            )
-            if transformDelta >= 0.010,
-               now.timeIntervalSince(lastTransformPublishTime) >= transformPublishInterval {
-                lastTransformPublished = smoothed
-                lastTransformPublishTime = now
-                transformChannel.parallax = smoothed
-            }
-
             let detailDelta = max(
                 abs(smoothed.width - lastDetailPublished.width),
                 abs(smoothed.height - lastDetailPublished.height)
@@ -8177,11 +9184,8 @@ private final class SpatialArtworkMotionObserver {
         manager.stopDeviceMotionUpdates()
         baseline = nil
         smoothed = .zero
-        lastTransformPublished = .zero
         lastDetailPublished = .zero
-        lastTransformPublishTime = .distantPast
         lastDetailPublishTime = .distantPast
-        transformChannel.parallax = .zero
         detailChannel.parallax = .zero
     }
 }
@@ -8349,12 +9353,20 @@ private struct LandscapeMotionArtworkImage: View {
     }
 }
 
-private struct FluidPlayerPage: View {
+private struct FluidPlayerPage: View, Equatable {
     let song: DemoSong
     let isPlaying: Bool
     let isLandscape: Bool
     var showsBackdrop: Bool = true
     let motionChannel: SpatialMotionChannel
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.song.hasSamePlaybackPresentation(as: rhs.song)
+            && lhs.isPlaying == rhs.isPlaying
+            && lhs.isLandscape == rhs.isLandscape
+            && lhs.showsBackdrop == rhs.showsBackdrop
+            && lhs.motionChannel === rhs.motionChannel
+    }
 
     var body: some View {
         let palette = PlayerPaletteCache.shared.palette(for: song)
@@ -8461,36 +9473,63 @@ private struct FluidPlayerPage: View {
 }
 
 #if DEBUG
+struct CardSongSurgePreview: View {
+    @State private var selectedIndex = 0
+    @Environment(\.playerEconomyMode) private var economyMode
+    private let tracks: [DemoSong] = {
+        guard let base = ProcessInfo.processInfo.environment["FLIPMUSIC_TEST_COVER_BASE"] else {
+            return Array(DemoSong.library.prefix(2))
+        }
+        return [1, 2].map { id in
+            DemoSong(id: id, title: "Cover test \(id)", artist: "Fixture", colors: [.black],
+                     artworkURL: base + "/\(id).png")
+        }
+    }()
+
+    var body: some View {
+        FluidPlayerOverlay(
+            songs: tracks, nowPlaying: tracks[selectedIndex], isPlaying: true,
+            isContentVisible: true, isLandscape: false,
+            onClose: {}, onSwipeDismiss: {}, onTogglePlayback: {},
+            onSongChange: { song in
+                if let index = tracks.firstIndex(where: { $0.id == song.id }) { selectedIndex = index }
+            }
+        )
+        .environment(\.playerEconomyMode, economyMode || ProcessInfo.processInfo.arguments.contains("--card-surge-economy"))
+        .task {
+            guard ProcessInfo.processInfo.environment["FLIPMUSIC_TEST_COVER_BASE"] != nil else { return }
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled { selectedIndex = 1 }
+        }
+        .frame(maxWidth: 410)
+        .padding(18)
+        .background(Color(white: 0.06).ignoresSafeArea())
+    }
+}
+
 /// Local-only fixture: no music account or network required for layout/interaction QA.
 struct FlexPlayerPreview: View {
     @State private var selectedIndex = 0
     @State private var playing = true
     @State private var closed = false
-    private let tracks: [DemoSong] = (0..<20).map { index in
-        let color = [UIColor.systemTeal, .systemOrange, .systemIndigo, .systemPink, .systemBlue][index % 5]
-        let artwork = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 400)).image { context in
-            color.withAlphaComponent(0.6).setFill()
-            context.fill(CGRect(x: 0, y: 0, width: 400, height: 400))
-            UIColor.black.withAlphaComponent(0.3).setFill()
-            context.fill(CGRect(x: 0, y: 200, width: 400, height: 200))
-            UIColor.white.withAlphaComponent(0.8).setFill()
-            context.cgContext.fillEllipse(in: CGRect(x: 240, y: 50, width: 95, height: 95))
-            ("FLIP / \(index + 1)" as NSString).draw(at: CGPoint(x: 25, y: 320), withAttributes: [.font: UIFont.systemFont(ofSize: 38, weight: .bold), .foregroundColor: UIColor.white])
-        }
-        return DemoSong(id: 91000 + index, title: index == 0 ? "夜航" : "音乐 \(index + 1)", artist: "林间电台", colors: [Color(color), .black], artworkImage: artwork, lyricsText: "[00:00.00]月光落在湖面\n[00:10.00]晚风带我远航")
-    }
+    private let tracks = DemoSong.library
 
     var body: some View {
+        NavigationStack {
         if closed {
             Text("已退出悬停模式").accessibilityIdentifier("flex-preview-closed")
         } else {
+            GeometryReader { proxy in
             FlexPlayerView(
                 songs: ProcessInfo.processInfo.arguments.contains("--flex-empty") ? [] : tracks,
                 nowPlaying: tracks[selectedIndex], isPlaying: playing, isPlaybackLoading: false,
+                divisionFrame: ProcessInfo.processInfo.arguments.contains("--duo-interaction-test") ? CGRect(x: proxy.size.width / 2 - 4, y: 0, width: 8, height: proxy.size.height) : nil,
                 onClose: { closed = true },
                 onTogglePlayback: { playing.toggle() },
                 onSongChange: { song in selectedIndex = tracks.firstIndex(where: { $0.id == song.id })!; playing = true }
             )
+            }
+        }
         }
     }
 }
@@ -9869,6 +10908,7 @@ private struct RotatingPlayerArtwork: View {
 
 private struct FluidPlayerProgress: View {
     let song: DemoSong
+    var fixedTint: Color? = nil
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.playerVisualsActive) private var visualsActive
     @State private var elapsed: TimeInterval = 0
@@ -9884,9 +10924,9 @@ private struct FluidPlayerProgress: View {
             VStack(spacing: 8) {
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(palette.accent.opacity(0.22))
+                        Capsule().fill((fixedTint ?? palette.accent).opacity(0.22))
                         Capsule()
-                            .fill(palette.accent)
+                            .fill(fixedTint ?? palette.accent)
                             .frame(width: proxy.size.width * progress)
                     }
                 }
@@ -9898,7 +10938,7 @@ private struct FluidPlayerProgress: View {
                     Text(duration > 0 ? "-\(formatTime(max(0, duration - elapsed)))" : "--:--")
                 }
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(palette.secondaryText)
+                .foregroundStyle(fixedTint?.opacity(0.65) ?? palette.secondaryText)
             }
         .task(id: PlayerVisualRefreshID(songID: song.id, active: shouldRefresh)) {
             guard shouldRefresh else { return }
@@ -10846,32 +11886,28 @@ private final class PlayerArtworkWarmupCache {
     }
 
     func preload(songs: [DemoSong]) {
-        let targets = songs.compactMap { song -> (id: Int, image: UIImage)? in
-            let hasLocalArtwork = song.artworkImage != nil || song.mediaItem?.artwork != nil
-            guard hasLocalArtwork,
-                  artworkCache.object(forKey: NSNumber(value: song.id)) == nil,
-                  warmingIDs.contains(song.id) == false,
-                  let image = song.artworkImage
-                    ?? song.mediaItem?.artwork?.image(at: CGSize(width: 320, height: 320)) else { return nil }
-            return (song.id, image)
+        let pending = songs.filter { song in
+            guard song.artworkImage != nil || song.mediaItem != nil,
+                  artwork(for: song) == nil else { return false }
+            return warmingIDs.insert(song.id).inserted
         }
-        guard targets.isEmpty == false else { return }
-        targets.forEach { warmingIDs.insert($0.id) }
+        guard !pending.isEmpty else { return }
 
-        Task(priority: .utility) { @MainActor [weak self, targets] in
+        Task(priority: .utility) { @MainActor [weak self] in
             guard let self else { return }
-            let batchSize = 12
-            for batchStart in stride(from: 0, to: targets.count, by: batchSize) {
-                let batch = Array(targets[batchStart..<min(batchStart + batchSize, targets.count)])
-                for target in batch {
-                    guard Task.isCancelled == false else { break }
-                    if let image = await target.image.byPreparingForDisplay() {
-                        artworkCache.setObject(image, forKey: NSNumber(value: target.id))
-                        token(for: target.id).markUpdated()
-                    }
-                }
+            // Opening the card schedules artwork work; it must not extract
+            // several MediaPlayer images in the same UI update.
+            await Task.yield()
+            defer { pending.forEach { self.warmingIDs.remove($0.id) } }
+            for song in pending {
+                guard !Task.isCancelled else { return }
+                guard let source = song.artworkImage
+                    ?? song.mediaItem?.artwork?.image(at: CGSize(width: 320, height: 320)),
+                      let image = await source.byPreparingForDisplay() else { continue }
+                let key = NSNumber(value: song.id)
+                artworkCache.setObject(image, forKey: key)
+                token(for: song.id).markUpdated()
             }
-            targets.forEach { self.warmingIDs.remove($0.id) }
         }
     }
 }
@@ -10955,13 +11991,13 @@ private struct TopSettingsButton: View {
 
 private struct PlayerPill: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let song: DemoSong
     let isPlaying: Bool
     let isPlaybackLoading: Bool
     let isActive: Bool
     let namespace: Namespace.ID
     let isPlayerCardVisible: Bool
-    let nextSong: DemoSong?
     @Binding var playerPillFrame: CGRect
     let action: () -> Void
     let onTogglePlayback: () -> Void
@@ -10997,7 +12033,14 @@ private struct PlayerPill: View {
         artworkOffset * 0.55
     }
 
-    private var renderedSong: DemoSong { song }
+    private var renderedSong: DemoSong {
+        if let displayedSong, displayedSong.id != song.id { return displayedSong }
+        return song
+    }
+
+    private var allowsBarMotion: Bool {
+        !isPlayerCardVisible && scenePhase == .active && !reduceMotion
+    }
 
     var body: some View {
         ZStack {
@@ -11005,7 +12048,7 @@ private struct PlayerPill: View {
                 song: song,
                 isActive: isActive,
                 isPlaying: isPlaying,
-                isMotionEnabled: !isPlayerCardVisible && scenePhase == .active
+                isMotionEnabled: allowsBarMotion
             )
 
             HStack(spacing: 10) {
@@ -11014,7 +12057,7 @@ private struct PlayerPill: View {
                     incomingSong: incomingSong,
                     flipProgress: flipProgress,
                     flipDirection: flipDirection,
-                    isPlaying: isPlaying && !isPlayerCardVisible && scenePhase == .active,
+                    isPlaying: isPlaying && allowsBarMotion,
                     isPlaybackLoading: isPlaybackLoading,
                     swipeOffset: contentSwipeOffset,
                     dragFade: isTextVisible ? max(0.20, 1 - abs(boundedDragOffset) / 120) : 0
@@ -11044,6 +12087,7 @@ private struct PlayerPill: View {
             PlayerPillGlassAura(song: song, isActive: isActive)
         }
         .clipShape(RoundedRectangle(cornerRadius: 27))
+        .anchorPreference(key: SnowPillAnchor.self, value: .bounds) { $0 }
         .overlay {
             RoundedRectangle(cornerRadius: 27)
                 .stroke(.white.opacity(isActive ? 0.12 : 0.065), lineWidth: 0.7)
@@ -11129,11 +12173,15 @@ private struct PlayerPill: View {
             flipProgress = 0
         }
         .onChange(of: song.id) { _, _ in
-            contentFlipTask?.cancel()
-            contentFlipTask = nil
-            displayedSong = song
-            incomingSong = nil
-            flipProgress = 0
+            if allowsBarMotion {
+                runSongFlip(to: song)
+            } else {
+                contentFlipTask?.cancel()
+                contentFlipTask = nil
+                displayedSong = song
+                incomingSong = nil
+                flipProgress = 0
+            }
         }
         .onDisappear {
             pendingSwipeTask?.cancel()
@@ -11245,12 +12293,13 @@ private struct PlayerPill: View {
     }
 
     private func runSongFlip(to newSong: DemoSong) {
+        contentFlipTask?.cancel()
+        contentFlipTask = nil
         guard displayedSong?.id != newSong.id else {
             incomingSong = nil
             flipProgress = 0
             return
         }
-        contentFlipTask?.cancel()
         if displayedSong == nil {
             displayedSong = newSong
             return
@@ -11363,7 +12412,7 @@ private struct PlayerPillContentFace: View {
             PlayerPillArtworkThumb(song: song, isSpinning: isPlaying && isFlipping == false)
                 .opacity(max(0.24, Double(dragFade)))
 
-            PlayerPillSongText(song: song, isPlaying: isPlaying, isLoading: isPlaybackLoading)
+            PlayerPillSongText(song: song, isLoading: isPlaybackLoading)
                 .opacity(Double(dragFade))
         }
         .padding(.trailing, 2)
@@ -11383,7 +12432,7 @@ private struct PlayerPillArtworkThumb: View {
         ZStack {
             LinearGradient(colors: song.colors, startPoint: .topLeading, endPoint: .bottomTrailing)
 
-            SongArtworkLayer(song: song)
+            SongArtworkLayer(song: song).id(song.id)
         }
         .frame(width: 34, height: 34)
         .clipShape(Circle())
@@ -11647,6 +12696,7 @@ private struct PlayerPillOrbitingRimLight: View {
     let isPlaying: Bool
     let isActive: Bool
     let isMotionEnabled: Bool
+    @Environment(\.playerEconomyMode) private var economyMode
 #if DEBUG
     @Environment(\.playerRenderTestTime) private var testTime
     @Environment(\.playerAnimationReferenceEvaluation) private var referenceEvaluation
@@ -11657,7 +12707,7 @@ private struct PlayerPillOrbitingRimLight: View {
         let cachedPrimaryPhase = randomUnit(salt: 0.43)
         let cachedSecondaryPhase = randomUnit(salt: 1.91)
         let cachedPulsePhase = randomUnit(salt: 2.71)
-        TimelineView(.animation(minimumInterval: 1.0 / 12.0, paused: !isMotionEnabled)) { timeline in
+        TimelineView(.animation(minimumInterval: economyMode ? 1.0 / 6.0 : 1.0 / 12.0, paused: !isMotionEnabled)) { timeline in
 #if DEBUG
             let time = testTime ?? timeline.date.timeIntervalSinceReferenceDate
             let speed = referenceEvaluation ? 0.055 + song.rhythmEnergy * 0.025 : cachedSpeed
@@ -11851,6 +12901,7 @@ private struct PlayerPillRhythmLights: View {
     let song: DemoSong
     let isPlaying: Bool
     let isMotionEnabled: Bool
+    @Environment(\.playerEconomyMode) private var economyMode
 #if DEBUG
     @Environment(\.playerRenderTestTime) private var testTime
 #endif
@@ -11889,7 +12940,7 @@ private struct PlayerPillRhythmLights: View {
     var body: some View {
         TimelineView(
             .animation(
-                minimumInterval: 1.0 / 15.0,
+                minimumInterval: economyMode ? 1.0 / 6.0 : 1.0 / 15.0,
                 paused: !isMotionEnabled || !isPlaying
             )
         ) { timeline in
@@ -12192,21 +13243,20 @@ private struct PlayerPillPlaybackButtonIcon: View {
 
 private struct PlayerPillSongText: View {
     let song: DemoSong
-    let isPlaying: Bool
     let isLoading: Bool
 
     var body: some View {
         GeometryReader { proxy in
             ZStack(alignment: .leading) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isPlaying ? song.title : "FlipMusic")
+                    Text(song.title)
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.68)
 
-                    Text(isPlaying ? song.artist : "A simple way to listen music")
-                        .font(.system(size: isPlaying ? 12 : 11, weight: .medium))
+                    Text(song.artist)
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.white.opacity(0.82))
                         .lineLimit(1)
                         .minimumScaleFactor(0.58)
@@ -12228,7 +13278,6 @@ private struct PlayerPillSongText: View {
         }
         .frame(height: 53, alignment: .center)
         .animation(.easeInOut(duration: 0.18), value: isLoading)
-        .animation(.easeInOut(duration: 0.18), value: isPlaying)
     }
 }
 
@@ -12817,6 +13866,7 @@ private struct DemoSong: Identifiable, Equatable {
     let artist: String
     let colors: [Color]
     let mediaItem: MPMediaItem?
+    let mediaPersistentID: MPMediaEntityPersistentID?
     let storeID: String?
     let albumPersistentID: MPMediaEntityPersistentID?
     let albumTrackCount: Int
@@ -12849,6 +13899,7 @@ private struct DemoSong: Identifiable, Equatable {
         self.title = title
         self.artist = artist
         self.colors = colors
+        self.mediaPersistentID = mediaItem?.persistentID
         self.mediaItem = mediaItem
         self.storeID = storeID
         self.albumPersistentID = albumPersistentID
@@ -12862,7 +13913,7 @@ private struct DemoSong: Identifiable, Equatable {
         self.source = source
     }
 
-    var isPlayable: Bool {
+    nonisolated var isPlayable: Bool {
         hasApplePlaybackSource || previewURL != nil
     }
 
@@ -12898,15 +13949,15 @@ private struct DemoSong: Identifiable, Equatable {
         mediaItem === other.mediaItem
     }
 
-    var hasApplePlaybackSource: Bool {
-        mediaItem != nil || storeID != nil
+    nonisolated var hasApplePlaybackSource: Bool {
+        mediaPersistentID != nil || storeID != nil
     }
 
-    var isPlaceholder: Bool {
+    nonisolated var isPlaceholder: Bool {
         source == .placeholder
     }
 
-    var isAlbumCard: Bool {
+    nonisolated var isAlbumCard: Bool {
         source == .album
     }
 
@@ -12998,7 +14049,7 @@ private struct DemoSong: Identifiable, Equatable {
     ]
 }
 
-private enum DemoSongSource: Hashable {
+nonisolated private enum DemoSongSource: Hashable {
     case demo
     case library
     case album
@@ -13472,3 +14523,9 @@ private struct DuoQueueSheet: View {
         .preferredColorScheme(.dark)
     }
 }
+
+
+import SwiftUI
+import UIKit
+import MediaPlayer
+import Combine

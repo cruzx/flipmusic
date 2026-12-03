@@ -34,6 +34,104 @@ final class musicfindUITests: XCTestCase {
     }
 
     @MainActor
+    func testPlayerCardOpensAndDismisses() {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["FLIPMUSIC_SPATIAL_TEST_VECTOR"] = "0.65,-0.2"
+        app.launch()
+
+        let pill = app.descendants(matching: .any)["bottom-player-song"].firstMatch
+        let close = app.buttons["关闭播放器"]
+        XCTAssertTrue(pill.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["正在加载曲库"].waitForNonExistence(timeout: 20))
+
+        func openCard() {
+            // The pill recognizes taps through its drag gesture.
+            let start = pill.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 4, dy: 0)))
+        }
+
+        openCard()
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["fluid-player-song-title"].firstMatch.exists)
+        let cardScreenshot = XCTAttachment(screenshot: app.screenshot())
+        cardScreenshot.name = "Player card with simulated tilt"
+        cardScreenshot.lifetime = .keepAlways
+        add(cardScreenshot)
+        close.tap()
+        XCTAssertTrue(pill.waitForExistence(timeout: 5))
+
+        openCard()
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.43))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.76)))
+        XCTAssertTrue(pill.waitForExistence(timeout: 5))
+        XCTAssertFalse(close.exists)
+    }
+
+    @MainActor
+    func testPlayerCardLiquidAtRest() {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["FLIPMUSIC_SPATIAL_TEST_VECTOR"] = "0,0"
+        app.launch()
+        let pill = app.descendants(matching: .any)["bottom-player-song"].firstMatch
+        XCTAssertTrue(pill.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["正在加载曲库"].waitForNonExistence(timeout: 20))
+        let start = pill.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 4, dy: 0)))
+        XCTAssertTrue(app.buttons["关闭播放器"].waitForExistence(timeout: 5))
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Player card liquid at rest"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+
+    @MainActor
+    func testLibraryCoverHandoffRecording() throws {
+        guard ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] == nil else {
+            throw XCTSkip("Requires a device music library")
+        }
+        let app = XCUIApplication()
+        app.launch()
+        let pill = app.descendants(matching: .any)["bottom-player-song"].firstMatch
+        XCTAssertTrue(pill.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["正在加载曲库"].waitForNonExistence(timeout: 20))
+        let start = pill.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 4, dy: 0)))
+        XCTAssertTrue(app.buttons["关闭播放器"].waitForExistence(timeout: 5))
+        let title = app.descendants(matching: .any)["fluid-player-song-title"].firstMatch
+        let original = title.value as? String
+        app.swipeLeft()
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value != %@", original ?? ""), object: title)
+        XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 6), .completed)
+        Thread.sleep(forTimeInterval: 2)
+        app.swipeRight()
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertEqual(title.value as? String, original)
+    }
+
+    @MainActor
+    func testPlayerCardSwipesToNextAndPreviousSong() {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--card-surge-test", "--card-surge-economy"]
+        app.launch()
+
+        let track = app.descendants(matching: .any)["fluid-player-song-title"].firstMatch
+        XCTAssertTrue(track.waitForExistence(timeout: 10))
+        XCTAssertEqual(track.value as? String, "1")
+
+        app.swipeLeft(velocity: .slow)
+        let next = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "2"), object: track)
+        XCTAssertEqual(XCTWaiter.wait(for: [next], timeout: 5), .completed)
+
+        app.swipeRight(velocity: .fast)
+        let previous = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: track)
+        XCTAssertEqual(XCTWaiter.wait(for: [previous], timeout: 5), .completed)
+    }
+
+    @MainActor
     func testLaunchPerformance() throws {
         // This measures how long it takes to launch your application.
         measure(metrics: [XCTApplicationLaunchMetric()]) {
