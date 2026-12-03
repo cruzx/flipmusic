@@ -2,6 +2,19 @@ import XCTest
 @testable import musicfind
 
 final class CardFluidSimulationTests: XCTestCase {
+    func testContourSmoothingPreservesTheTiltAtClosedWalls() {
+        var layer = CardFluidSimulation.Layer(
+            count: 24, gravityResponse: 0.58, pressure: 1200, drag: 5.4
+        )
+        for _ in 0..<120 { layer.step(tilt: 0.7, dt: 1.0 / 60) }
+
+        let last = layer.heights.count - 1
+        XCTAssertGreaterThan(layer.heights[last] - layer.heights[0], 0.1)
+        for edge in [0, last] {
+            XCTAssertEqual(layer.renderedSurfaceHeight(at: edge), layer.heights[edge], accuracy: 0.000001)
+        }
+    }
+
     func testFluidKeepsVolumeAndContinuesMovingAfterTiltStops() {
         var fluid = CardFluidSimulation()
         XCTAssertTrue(fluid.isSettled(at: 0))

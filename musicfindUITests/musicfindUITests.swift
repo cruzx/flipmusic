@@ -88,6 +88,30 @@ final class musicfindUITests: XCTestCase {
     }
 
     @MainActor
+    func testLibraryCoverHandoffRecording() throws {
+        guard ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] == nil else {
+            throw XCTSkip("Requires a device music library")
+        }
+        let app = XCUIApplication()
+        app.launch()
+        let pill = app.descendants(matching: .any)["bottom-player-song"].firstMatch
+        XCTAssertTrue(pill.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["正在加载曲库"].waitForNonExistence(timeout: 20))
+        let start = pill.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 4, dy: 0)))
+        XCTAssertTrue(app.buttons["关闭播放器"].waitForExistence(timeout: 5))
+        let title = app.descendants(matching: .any)["fluid-player-song-title"].firstMatch
+        let original = title.value as? String
+        app.swipeLeft()
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value != %@", original ?? ""), object: title)
+        XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 6), .completed)
+        Thread.sleep(forTimeInterval: 2)
+        app.swipeRight()
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertEqual(title.value as? String, original)
+    }
+
+    @MainActor
     func testPlayerCardSwipesToNextAndPreviousSong() {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()

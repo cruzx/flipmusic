@@ -29,7 +29,13 @@ struct CardFluidSimulation {
         func renderedSurfaceHeight(at index: Int) -> Double {
             let last = heights.count - 1
             func sample(_ offset: Int) -> Double {
-                heights[min(last, max(0, index + offset))]
+                let position = index + offset
+                let edge = min(last, max(0, position))
+                // Reflect the height differences, preserving the slope of
+                // the liquid as it approaches a wall.
+                return position == edge
+                    ? heights[edge]
+                    : 2 * heights[edge] - heights[2 * edge - position]
             }
             let body = (sample(-2) + 4 * sample(-1) + 6 * sample(0)
                         + 4 * sample(1) + sample(2)) / 16

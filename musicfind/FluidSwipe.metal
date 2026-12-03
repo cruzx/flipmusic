@@ -121,37 +121,91 @@ static float thinLiquidLevel(device const float *levels, int count, float x) {
     float depth = uv.y - surface;
     if (depth <= 0.0) return half4(0.0);
 
-    // Use actual local thickness. A wall crest is clear at its own tip even
-    // when it rises well above the middle of the liquid.
     float left = thinLiquidLevel(levels, count, uv.x - 0.021);
     float right = thinLiquidLevel(levels, count, uv.x + 0.021);
     float slope = (right - left) * (size.y / max(size.x, 1.0)) / 0.042;
-    float thickness = depth * thicknessScale * rsqrt(1.0 + slope * slope);
-    // Treat the first few pixels as the clear meniscus. The body builds up
-    // immediately below it instead of fading in through a wide, hazy band.
-    float pixelDepth = thicknessScale / max(size.y, 1.0);
-    float coverage = smoothstep(0.0, max(0.005, 1.35 * pixelDepth), thickness);
-    float absorption = (1.0 - exp(-thickness * 3.8)) * 0.58 * coverage;
+    float distance = depth * size.y * rsqrt(1.0 + slope * slope);
+    float coverage = smoothstep(0.0, 1.25, distance);
 
-    float preferredSlope = (uv.x - 0.36) * 0.56;
-    float incidence = (slope - preferredSlope) * 5.4;
-    float reflected = exp(-incidence * incidence);
-    float curvature = min(0.65, abs(left + right - 2.0 * surface) * 36.0);
-    float glintX = (uv.x - clamp(0.40 - slope * 0.34, 0.22, 0.77)) / 0.21;
-    float glintY = (thickness - (0.021 + abs(slope) * 0.018)) / 0.024;
-    float light = 0.13 * reflected * exp(-glintX * glintX - glintY * glintY) * coverage;
+    // The rim is thin and mostly clear. The optical path widens quickly
+    // under the rim, then deepens more slowly through the pool.
+    float path = (0.32 * smoothstep(1.0, 12.0, distance)
+                  + 0.68 * smoothstep(5.0, 0.53 * size.y, distance)) * thicknessScale;
+    float lensAxis = uv.x + 0.18 * depth + 0.9 * (right - left);
+    float transmittedLight = exp(-abs(lensAxis - 0.24) * 6.0);
+    float absorption = (1.0 - exp(-1.9 * path)) * mix(0.62, 0.42, transmittedLight);
+    float edgeShade = 0.12 * smoothstep(1.1, 3.4, distance)
+                          * (1.0 - smoothstep(4.1, 8.1, distance));
 
-    // Weak contact light only on the wet, curved wall. No drawn outline.
-    float wall = 1.0 - smoothstep(0.0, 0.067, min(uv.x, 1.0 - uv.x));
-    light += 0.053 * wall * exp(-thickness * 18.0) * coverage
-             * clamp(abs(slope) * 2.4 + curvature, 0.0, 1.0);
+    // A curved meniscus turns toward the light only over part of its width.
+    // Its highlight bends and slides with the simulated surface normal.
+    float normalAngle = atan(slope);
+    float keyX = (uv.x - 0.29 + normalAngle * 1.25) / 0.23;
+    float fillX = (uv.x - 0.81 + normalAngle * 0.8) / 0.13;
+    float rim = exp(-pow(abs(distance - 1.25) / 1.15, 2.0));
+    float lens = exp(-pow(abs(distance - 5.8 - 6.0 * abs(normalAngle)) / 4.4, 2.0));
+    float reflected = rim * (0.24 * exp(-keyX * keyX) + 0.11 * exp(-fillX * fillX))
+                    + lens * 0.22 * exp(-keyX * keyX);
+    // A narrow reflection follows the wetted side of the container.
+    float wallDistance = min(position.x, size.x - position.x);
+    float wallReflection = exp(-pow(abs(wallDistance - 2.1) / 1.7, 2.0));
+    reflected += wallReflection * 0.20 * smoothstep(1.0, 7.0, distance)
+               * (1.0 - smoothstep(18.0, 0.56 * size.y, distance));
 
-    float body = smoothstep(0.028, 0.56, thickness);
-    half3 shallowDye = mix(dye.rgb, lightColor.rgb, 0.10h);
-    half3 deepDye = mix(dye.rgb * 0.73h, dye.rgb, 0.31h);
-    half3 pigment = mix(shallowDye, deepDye, half(body));
-    half3 sheen = mix(lightColor.rgb, half3(1.0), 0.72h);
-    half a = half(absorption + (1.0 - absorption) * light);
-    half3 rgb = pigment * half(absorption * (1.0 - light)) + sheen * half(light);
-    return half4(rgb, a);
+    half3 shallowDye = mix(dye.rgb, lightColor.rgb, 0.23h);
+    half3 deepDye = dye.rgb * 0.56h;
+    half3 body = mix(shallowDye, deepDye, half(smoothstep(0.28, 1.15, path)));
+    body = mix(body, lightColor.rgb, half(transmittedLight * smoothstep(0.08, 0.48, path) * 0.14));
+    half bodyAlpha = half(absorption + (1.0 - absorption) * edgeShade);
+    half3 bodyRGB = body * half(absorption * (1.0 - edgeShade));
+    half reflectionAlpha = half(reflected);
+    half3 reflectedLight = mix(lightColor.rgb, half3(1.0), 0.78h);
+    return half4(bodyRGB * (1.0h - reflectionAlpha) + reflectedLight * reflectionAlpha,
+                 bodyAlpha * (1.0h - reflectionAlpha) + reflectionAlpha) * half(coverage);
+}
+
+// Radial gravity-wave packets launched at the lower edge. The leading swell
+// travels faster than its capillary tail. Overlapping slopes bend the artwork.
+static float2 cardWaveSlope(float2 position, float2 size, device const float *packets, int count) {
+    float2 point = position / max(size.y, 1.0);
+    float aspect = size.x / max(size.y, 1.0);
+    float2 slope = 0;
+    for (int i = 0; i + 5 < count; i += 6) {
+        float2 delta = point - float2(aspect * packets[i], 1.025);
+        float radius = max(length(delta), 0.001);
+        float u = (radius - packets[i + 1]) * packets[i + 3];
+        float wake = (radius - packets[i + 2]) * packets[i + 3] / 0.82;
+        // Beyond five widths the Gaussian is below 1.4e-11.
+        if (abs(u) > 5 && abs(wake) > 5) continue;
+        float cosine;
+        float sine = sincos(u * 2.35, cosine);
+        float swell = packets[i + 4] * exp(-u*u) * (cosine - 0.85*u*sine);
+        float tail = packets[i + 5] * exp(-wake*wake) * cos(2.8*wake);
+        slope += delta / radius * (swell + tail);
+    }
+    return clamp(slope, -1.0, 1.0);
+}
+
+[[ stitchable ]] half4 coverWaveRefraction(float2 position, SwiftUI::Layer image,
+                                           float2 coverSize, device const float *packets, int count) {
+    float2 cardSize = float2(coverSize.x, coverSize.y / 0.72);
+    float2 slope = cardWaveSlope(position, cardSize, packets, count);
+    float opacity = smoothstep(0.015, 0.60, length(slope)) * 0.78;
+    return image.sample(clamp(position - slope * 7.0, float2(0), coverSize)) * half(opacity);
+}
+
+[[ stitchable ]] half4 cardWaterWave(float2 position, float2 size, device const float *packets, int count, half4 albumTint) {
+    if (position.y >= 0.88 * size.y) return half4(0);
+    float2 slope = cardWaveSlope(position, size, packets, count);
+    float2 point = position / max(size.y, 1.0);
+    float facing = dot(slope, float2(-0.38,-0.92));
+    half3 dye = albumTint.rgb / max(0.22h, max(albumTint.r, max(albumTint.g, albumTint.b)));
+    half light = half(max(facing, 0.0)) * 0.15h;
+    half shade = half(max(-facing, 0.0)) * 0.085h;
+    half weight = half((1.0 - 0.20 * smoothstep(0.30, 0.50, point.y))
+                       * (1.0 - smoothstep(0.50, 0.88, point.y)));
+    half glow = half(smoothstep(0.025, 0.68, max(facing, 0.0))
+                     * smoothstep(0.38, 0.82, point.y)) * 0.045h;
+    return half4(mix(dye, half3(1), 0.32h) * light, light + shade) * weight
+         + half4(dye * glow, glow) * weight;
 }
