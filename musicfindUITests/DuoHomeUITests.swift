@@ -33,10 +33,8 @@ final class DuoHomeUITests: XCTestCase {
         XCTAssertNotEqual(rack.value as? String, initial)
         rack.swipeDown(velocity: .fast)
         XCTAssertTrue(confirm.exists)
-#if !targetEnvironment(simulator)
         app.buttons["关闭播放列表"].tap()
-        XCTAssertFalse(confirm.exists)
-#endif
+        XCTAssertTrue(confirm.wait(for: \.isHittable, toEqual: false, timeout: 3))
     }
 
 #if targetEnvironment(simulator)

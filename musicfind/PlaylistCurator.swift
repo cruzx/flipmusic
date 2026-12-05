@@ -18,10 +18,10 @@ struct CuratedPlaylistSection: Identifiable, Equatable {
 
         var title: String {
             switch self {
-            case .opening: "轻盈开场"
-            case .lift: "节奏升温"
-            case .deep: "情绪深夜"
-            case .resolve: "安静收尾"
+            case .opening: String(localized: "An Easy Start")
+            case .lift: String(localized: "Picking Up the Pace")
+            case .deep: String(localized: "After Dark")
+            case .resolve: String(localized: "A Quiet Finish")
             }
         }
 
@@ -149,10 +149,10 @@ enum PlaylistCurator {
 
     private static func playlistTitle(referenceDate: Date, calendar: Calendar) -> String {
         switch calendar.component(.hour, from: referenceDate) {
-        case 5..<11: "晨光拾音"
-        case 11..<18: "午后脉冲"
-        case 18..<23: "夜色回声"
-        default: "午夜心事"
+        case 5..<11: String(localized: "Morning Finds")
+        case 11..<18: String(localized: "Afternoon Pulse")
+        case 18..<23: String(localized: "Evening Echoes")
+        default: String(localized: "Midnight Thoughts")
         }
     }
 

@@ -26,6 +26,8 @@ struct ContentView: View {
     @AppStorage("duoOuterLayoutEnabled") private var duoOuterLayoutEnabled = false
     @AppStorage("homeEasterEggEnabled") private var homeEasterEggEnabled = true
     @State private var isDuoQueuePresented = false
+    @AppStorage("lastFeaturedChristmasTrackCount") private var lastFeaturedChristmasTrackCount = 0
+    @State private var initialShelfSelection: String?
     @State private var showsPlaylistShelf = false
     @State private var isSettingsPresented = false
     @State private var openFlexAfterSettings = false
@@ -35,15 +37,18 @@ struct ContentView: View {
     @State private var nowPlaying = DemoSong.library[0]
     @StateObject private var musicConnector = MusicConnectionManager()
     @State private var isPlayerCardVisible = false
+    @State private var playbackSnow = PlaybackSnowGlobe()
+    @State private var swipeShade = PlayerSwipeShade()
     @State private var isPlayerCardExpanded = false
     @State private var isPlayerCardContentVisible = false
     @State private var isPlayerCardDismissing = false
     @State private var playerMorphProgress: CGFloat = 0
     @State private var playerPillFrame: CGRect = .zero
     @State private var playerCardPlaybackSongs: [DemoSong] = []
-    @State private var homeDriftAmount: CGFloat = 0
+    @GestureState private var draggingHomeWall = false
     @State private var homeSongs: [DemoSong] = []
     @State private var availableHomeSongs: [DemoSong] = []
+    @State private var christmasWallOrder: [DemoSong] = []
     @State private var homePendingSongs: [DemoSong] = []
     @State private var homeFlipVariations: [Int: HomeFlipVariation] = [:]
     @State private var homeFlippingIndices: Set<Int> = []
@@ -63,7 +68,6 @@ struct ContentView: View {
     @State private var currentTimeMood = HomeTimeMood.current
     @StateObject private var shakeObserver = ShakeMotionObserver()
     private let timeMoodTimer = Timer.publish(every: 300, on: .main, in: .common).autoconnect()
-    @State private var homeIdleTask: Task<Void, Never>?
     @State private var homeFlipTask: Task<Void, Never>?
     @Namespace private var playerExpansionNamespace
 
@@ -73,14 +77,13 @@ struct ContentView: View {
             return availableHomeSongs
         }
 
-        return homeLoadingPlaceholders
+        return Self.homeLoadingPlaceholders
     }
 
-    private var homeLoadingPlaceholders: [DemoSong] {
-        (0..<96).map { DemoSong.placeholder(id: -20_000 - $0, colors: []) }
-    }
+    private static let homeLoadingPlaceholders = (0..<96).map { DemoSong.placeholder(id: -20_000 - $0, colors: []) }
     private var visibleHomeSongs: [DemoSong] {
-        homeSongs.isEmpty ? songs : homeSongs
+        if musicConnector.showsChristmasHome { return christmasWallOrder.isEmpty ? MusicConnectionManager.christmasHomeSongs : christmasWallOrder }
+        return homeSongs.isEmpty ? songs : homeSongs
     }
     private var isInitialLibraryLoadingVisible: Bool {
         if musicConnector.isInitialLibraryLoading {
@@ -121,7 +124,7 @@ struct ContentView: View {
     }
 
     private var stablePlayerCardSongs: [DemoSong] {
-        playerCardPlaybackSongs.isEmpty ? playerPlaybackSongs : playerCardPlaybackSongs
+        playerCardPlaybackSongs
     }
 
     var body: some View {
@@ -133,6 +136,8 @@ struct ContentView: View {
             let usesDuoLayout = duoOuterLayoutEnabled && !isLandscape
             let duoRailWidth: CGFloat = 0
             let homeColumnCount = isLandscape ? 5 : 4
+            let minimumScale = HomeBackdropScale.minimumPlayerScale
+            let wallOverscan = ceil((proxy.size.height * (1 - minimumScale) / 2 + proxy.safeAreaInsets.bottom) / minimumScale)
             let duoTileWidth = max(0, (proxy.size.width - duoRailWidth - spacing * 5) / 4)
             let chromeOpacity = isLandscape ? 0.0 : 1.0
 
@@ -142,57 +147,66 @@ struct ContentView: View {
 
             if !showsAutomaticFold {
             ScrollView(showsIndicators: false) {
+                let gridSongs = visibleHomeSongs
                 let showCoverGlow = isHomeSurfaceVisible && isPlaybackVisuallyActive
-                    && visibleHomeSongs.contains { $0.id == nowPlaying.id }
+                    && gridSongs.contains { $0.id == nowPlaying.id }
+                let glowTarget = showCoverGlow ? CoverGlowTarget(song: nowPlaying) : nil
                 HStack(alignment: .top, spacing: spacing) {
-                    ForEach(Array(0..<homeColumnCount), id: \.self) { column in
+                    ForEach(0..<homeColumnCount, id: \.self) { column in
                         LazyVStack(spacing: spacing) {
-                            ForEach(songSlotsForColumn(column, columnCount: homeColumnCount)) { slot in
+                            let rowCount = (gridSongs.count + homeColumnCount - 1 - column) / homeColumnCount
+                            ForEach(0..<rowCount, id: \.self) { row in
+                                let index = row * homeColumnCount + column
+                                let song = gridSongs[index]
                                 HomeInteractiveSongSquare(
-                                    frontSong: slot.song,
-                                    backSong: homePendingSongs.indices.contains(slot.id) ? homePendingSongs[slot.id] : slot.song,
-                                    displayedSong: slot.song,
-                                    isPlaying: slot.song.id == nowPlaying.id,
-                                    gravity: showCoverGlow ? homeCoverGravity(for: slot.song) : .zero,
-                                    isFlipping: isHomeFlipping && homeFlippingIndices.contains(slot.id),
-                                    isAppearing: homeAppearingFlipIndices.contains(slot.id),
+                                    frontSong: song,
+                                    backSong: homePendingSongs.indices.contains(index) ? homePendingSongs[index] : song,
+                                    displayedSong: song,
+                                    isPlaying: song.id == nowPlaying.id,
+                                    gravity: glowTarget.map { homeCoverGravity(for: song, target: $0) } ?? .zero,
+                                    isFlipping: isHomeFlipping && homeFlippingIndices.contains(index),
+                                    isAppearing: homeAppearingFlipIndices.contains(index),
                                     isMotionPaused: !isHomeSurfaceVisible || economyMode,
                                     flipGeneration: homeFlipGeneration,
-                                    variation: homeFlipVariations[slot.id] ?? .zero,
+                                    variation: homeFlipVariations[index] ?? .zero,
                                     onTap: {
-                                        playHomeSong(slot.song)
+                                        playHomeSong(song)
                                     },
                                     onDislike: {
-                                        dislikeHomeSong(slot.song)
+                                        dislikeHomeSong(song)
                                     }
                                 )
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(Text("\(song.title)，\(song.artist)"))
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityIdentifier("home-cover-\(index)")
                                 // Slot IDs stay stable for flip animations; reset their visual state only when the playlist changes.
-                                .id("home-playlist-\(musicConnector.selectedApplePlaylistID)-slot-\(slot.id)")
+                                .id("home-playlist-\(musicConnector.selectedApplePlaylistID)-slot-\(index)")
                                 .onAppear {
-                                    loadMoreHomeSongsIfNeeded(slot)
+                                    loadMoreHomeSongsIfNeeded(index)
                                 }
                             }
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.top, usesDuoLayout ? (column.isMultiple(of: 2) ? 0 : (duoTileWidth + spacing) / 2) : (isLandscape ? 0 : topOffset(for: column)))
-                        .offset(y: homeDriftOffset(for: column))
+                        .modifier(HomeColumnDrift(column: column, active: isHomeSurfaceVisible && !draggingHomeWall && !reduceCardMotion))
                     }
                 }
                 .padding(.horizontal, isLandscape ? 0 : spacing)
                 .padding(.top, isLandscape ? 0 : spacing)
-                .padding(.bottom, isLandscape ? spacing : 92)
+                .padding(.bottom, (isLandscape ? spacing : 92) + wallOverscan)
             }
+            .padding(.bottom, -wallOverscan)
             .padding(.trailing, duoRailWidth)
             .ignoresSafeArea(edges: isLandscape ? .all : [])
             .simultaneousGesture(
                 DragGesture(minimumDistance: 1)
-                    .onChanged { _ in
-                        registerHomeInteraction()
-                    }
+                    .updating($draggingHomeWall) { _, dragging, _ in dragging = true }
             )
             .blur(radius: sceneBackdropBlur, opaque: false)
-            .scaleEffect(activeTab == .settings ? 0.985 : (isPlayerCardVisible ? 0.985 : 1))
-            .animation(.smooth(duration: 0.24, extraBounce: 0.0), value: isPlayerCardVisible)
+            .modifier(HomeBackdropScale(shade: swipeShade,
+                                       expanded: isPlayerCardExpanded && !isPlayerCardDismissing,
+                                       showingSettings: activeTab == .settings))
             .zIndex(0)
 
             TopGlassFade()
@@ -210,7 +224,7 @@ struct ContentView: View {
                 .zIndex(1)
 
             VStack {
-                HStack(alignment: .top) {
+                HStack(alignment: musicConnector.isPlaying ? .top : .center) {
                     VStack(alignment: .leading, spacing: 8) {
                         if musicConnector.isPlaying {
                             HeaderNowPlayingBadge(song: playerDisplaySong)
@@ -220,12 +234,16 @@ struct ContentView: View {
                                 isPaused: !isHomeSurfaceVisible || economyMode
                             )
                         }
+
                     }
                     Spacer()
                     if !usesDuoLayout {
                     HStack(spacing: 6) {
-                        if !isInitialLibraryLoadingVisible && musicConnector.applePlaylistOptions.count > 1 {
-                            Button { showsPlaylistShelf = true } label: {
+                        if !isInitialLibraryLoadingVisible {
+                            Button {
+                                initialShelfSelection = lastFeaturedChristmasTrackCount == ChristmasPlaylist.tracks.count ? musicConnector.playingPlaylistShelfID : MusicPlaylistOption.christmas.id
+                                showsPlaylistShelf = true
+                            } label: {
                                 Image(systemName: "music.note.list")
                                     .font(.system(size: 18, weight: .semibold))
                                     .foregroundStyle(.white.opacity(0.90))
@@ -233,7 +251,7 @@ struct ContentView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("选择播放列表")
+                            .accessibilityLabel(String(localized: "Choose a playlist"))
                         }
 
                         TopSettingsButton {
@@ -260,7 +278,7 @@ struct ContentView: View {
             if isPlayerCardVisible {
                 ZStack {
                     // A scrim separates the card without re-blurring the live cover wall.
-                    Color.black.opacity(isPlayerCardExpanded ? 0.80 : 0)
+                    PlayerCardScrim(shade: swipeShade, expanded: isPlayerCardExpanded && !isPlayerCardDismissing)
                         .ignoresSafeArea()
 
                     GeometryReader { cardProxy in
@@ -277,7 +295,11 @@ struct ContentView: View {
                             isContentVisible: isPlayerCardContentVisible,
                             isLandscape: playerIsLandscape,
                             usesExternalPresentation: true,
+                            snowGlobe: playbackSnow,
                             onClose: hidePlayerCard,
+                            dismissTravel: playerIsLandscape ? cardProxy.size.height : cardProxy.size.height * 0.54 + resolvedCardHeight / 2 + 32,
+                            onSwipeProgress: { swipeShade.progress = $0 },
+                            onSwipeDismissBegan: { isPlayerCardDismissing = true },
                             onSwipeDismiss: completePlayerCardDismiss,
                             onTogglePlayback: toggleCurrentPlayback,
                             onSongChange: { song in
@@ -366,8 +388,14 @@ struct ContentView: View {
         .accessibilityHidden(showsPlaylistShelf)
         .overlay {
             if showsPlaylistShelf {
-                PlaylistRecordShelf(connector: musicConnector, onClose: { showsPlaylistShelf = false })
+                PlaylistRecordShelf(connector: musicConnector, initialSelection: initialShelfSelection, onClose: { showsPlaylistShelf = false })
+                    .onAppear { lastFeaturedChristmasTrackCount = ChristmasPlaylist.tracks.count }
             }
+        }
+        .alert(String(localized: "Apple Music access needed"), isPresented: $musicConnector.showsChristmasPermissionAlert) {
+            Button(String(localized: "Got it"), role: .cancel) {}
+        } message: {
+            Text(String(localized: "Allow FlipMusic to access Media & Apple Music in Settings."))
         }
         .accessibilityHidden(showsAutomaticFold)
         .allowsHitTesting(!showsAutomaticFold)
@@ -400,11 +428,11 @@ struct ContentView: View {
                 ToolbarItemGroup(placement: .bottomBar) {
                     Spacer()
                     Button { isDuoQueuePresented = true } label: {
-                        Label("播放队列", systemImage: "music.note.list")
+                        Label(String(localized: "Play queue"), systemImage: "music.note.list")
                     }
                     .accessibilityIdentifier("duo-queue")
                     Button { presentSettings() } label: {
-                        Label("我的音乐与设置", systemImage: "gearshape")
+                        Label(String(localized: "My music and settings"), systemImage: "gearshape")
                     }
                     .accessibilityIdentifier("duo-settings")
                 }
@@ -433,9 +461,16 @@ struct ContentView: View {
             DuoQueueSheet(
                 songs: playerPlaybackSongs,
                 currentSong: playerDisplaySong,
-                playlistSelection: musicConnector.selectedApplePlaylistID,
-                playlists: musicConnector.applePlaylistOptions,
-                onSelectPlaylist: musicConnector.selectApplePlaylist,
+                playlistSelection: musicConnector.playingPlaylistShelfID == MusicPlaylistOption.christmas.id ? MusicPlaylistOption.christmas.id : musicConnector.selectedApplePlaylistID,
+                playlists: musicConnector.shelfPlaylistOptions,
+                onSelectPlaylist: { id in
+                    if id == MusicPlaylistOption.christmas.id {
+                        isDuoQueuePresented = false
+                        musicConnector.playHomePlaylist(id)
+                    } else {
+                        musicConnector.selectApplePlaylist(id)
+                    }
+                },
                 onSelect: { song in
                     musicConnector.queuePlaybackPreservingOrder(for: song, in: playerPlaybackSongs)
                 }
@@ -457,6 +492,11 @@ struct ContentView: View {
             )
         }
         }
+        .background {
+            PlaybackScreenAwake(mode: scenePhase == .active ? (musicConnector.isPlaying ? .playing : .idle) : .inactive)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
         .task {
             await musicConnector.refreshAppleMusicLibraryIfPossible()
         }
@@ -477,13 +517,19 @@ struct ContentView: View {
                 }
             }
         }
-        .onChange(of: isHomeSurfaceVisible && !economyMode, initial: true) { _, enabled in
+        .onChange(of: musicConnector.showsChristmasHome) { _, christmas in
+            resetHomeFlipState()
+            christmasWallOrder = []
+            homeAutoFillTask?.cancel()
+            isHomeAppendingMore = false
+            isHomeLoadingMore = false
+            if !christmas { syncHomeSongsIfNeeded() }
+        }
+        .onChange(of: isHomeSurfaceVisible, initial: true) { _, enabled in
             if enabled {
                 shakeObserver.start()
-                scheduleHomeIdleDrift()
             } else {
                 shakeObserver.stop()
-                stopHomeDrift()
             }
         }
         .onDisappear {
@@ -491,7 +537,6 @@ struct ContentView: View {
             homeAutoFillTask?.cancel()
             homeAutoFillTask = nil
             resetHomeFlipState()
-            stopHomeDrift()
             shakeObserver.stop()
         }
         .onReceive(musicConnector.$currentSong.compactMap { $0 }) { song in
@@ -527,13 +572,17 @@ struct ContentView: View {
 
     private func playHomeSong(_ song: DemoSong) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        registerHomeInteraction()
 
         guard song.isPlayable, song.isPlaceholder == false else {
-            musicConnector.message = "这首暂时没有可播放资源。"
+            musicConnector.message = String(localized: "This song is currently unavailable to play.")
             return
         }
 
+        if musicConnector.showsChristmasHome {
+            nowPlaying = song
+            musicConnector.queuePlaybackPreservingOrder(for: song, in: MusicConnectionManager.christmasHomeSongs)
+            return
+        }
         let queueSnapshot = compactHomePlaybackSnapshot(startingWith: song)
         nowPlaying = song
         musicConnector.queuePlayback(for: song, in: queueSnapshot)
@@ -562,8 +611,8 @@ struct ContentView: View {
         var seenIDs = Set<Int>()
         var seenContent = Set<String>()
         return songs.filter { song in
-            let contentKey = "\(song.title.lowercased())|\(song.artist.lowercased())"
             guard seenIDs.insert(song.id).inserted else { return false }
+            let contentKey = "\(song.title.lowercased())|\(song.artist.lowercased())"
             guard seenContent.insert(contentKey).inserted else { return false }
             return true
         }
@@ -619,18 +668,32 @@ struct ContentView: View {
         return nil
     }
 
-    private func homeCoverGravity(for song: DemoSong) -> HomeCoverGravity {
-        HomeCoverGravity(offset: .zero, scale: 1, glow: coverRelationScore(song, to: nowPlaying))
+    private struct CoverGlowTarget {
+        let song: DemoSong
+        let words: Set<Substring>
+        let rhythmEnergy: Double
+
+        init(song: DemoSong) {
+            self.song = song
+            words = Self.words(for: song)
+            rhythmEnergy = song.rhythmEnergy
+        }
+
+        static func words(for song: DemoSong) -> Set<Substring> {
+            Set("\(song.title) \(song.artist)".lowercased().split(separator: " ").filter { $0.count > 3 })
+        }
     }
 
-    private func coverRelationScore(_ song: DemoSong, to target: DemoSong) -> CGFloat {
-        guard song.id != target.id else { return 1 }
+    private func homeCoverGravity(for song: DemoSong, target: CoverGlowTarget) -> HomeCoverGravity {
+        HomeCoverGravity(offset: .zero, scale: 1, glow: coverRelationScore(song, to: target))
+    }
+
+    private func coverRelationScore(_ song: DemoSong, to target: CoverGlowTarget) -> CGFloat {
+        guard song.id != target.song.id else { return 1 }
         var score: CGFloat = 0.18
-        if song.artist == target.artist { score += 0.40 }
-        if song.source == target.source { score += 0.12 }
-        let leftWords = Set("\(song.title) \(song.artist)".lowercased().split(separator: " ").map(String.init))
-        let rightWords = Set("\(target.title) \(target.artist)".lowercased().split(separator: " ").map(String.init))
-        let overlap = leftWords.intersection(rightWords).filter { $0.count > 3 }.count
+        if song.artist == target.song.artist { score += 0.40 }
+        if song.source == target.song.source { score += 0.12 }
+        let overlap = CoverGlowTarget.words(for: song).intersection(target.words).count
         score += CGFloat(min(overlap, 3)) * 0.09
         score += CGFloat(1 - abs(song.rhythmEnergy - target.rhythmEnergy)) * 0.18
         return min(1, score)
@@ -645,10 +708,10 @@ struct ContentView: View {
 
     private func showPlayerCard() {
         guard !isPlayerCardVisible else { return }
-        stopHomeDrift()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        playerCardPlaybackSongs = playerPlaybackSongs
+        playerCardPlaybackSongs = [playerDisplaySong]
         activeTab = .player
+        swipeShade.progress = 0
         isPlayerCardExpanded = false
         isPlayerCardContentVisible = false
         isPlayerCardDismissing = false
@@ -666,15 +729,18 @@ struct ContentView: View {
             withAnimation(animation) { isPlayerCardExpanded = true }
             try await Task.sleep(for: .milliseconds(reduceCardMotion ? 180 : 360))
             guard isPlayerCardVisible, !isPlayerCardDismissing else { return }
+            playerCardPlaybackSongs = playerPlaybackSongs
             isPlayerCardContentVisible = true
         } catch { return }
     }
 
     private func hidePlayerCard() {
         guard isPlayerCardVisible, !isPlayerCardDismissing else { return }
-        isPlayerCardDismissing = true
         isPlayerCardContentVisible = false
-        withAnimation(.easeIn(duration: 0.22)) { isPlayerCardExpanded = false }
+        withAnimation(.easeIn(duration: 0.22)) {
+            isPlayerCardDismissing = true
+            isPlayerCardExpanded = false
+        }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
             guard isPlayerCardDismissing else { return }
@@ -703,24 +769,14 @@ struct ContentView: View {
         }
     }
 
-    private func songSlotsForColumn(_ column: Int, columnCount: Int = 4) -> [HomeSongSlot] {
-        let gridSongs = visibleHomeSongs
-        return gridSongs.indices.compactMap { index in
-            guard index % columnCount == column else { return nil }
-            return HomeSongSlot(
-                id: index,
-                row: index / columnCount,
-                column: column,
-                song: gridSongs[index]
-            )
-        }
-    }
+
 
     private func displayedHomeSong(at index: Int) -> DemoSong {
         return visibleHomeSongs[index]
     }
 
     private func syncHomeSongsIfNeeded() {
+        guard !musicConnector.showsChristmasHome else { return }
         let sourceSignature = homeSourceSignature(for: songs)
         if homeSongs.isEmpty {
             homeSourceSignature = sourceSignature
@@ -889,14 +945,15 @@ struct ContentView: View {
         appendHomeSongsWithFlip(additions)
     }
 
-    private func loadMoreHomeSongsIfNeeded(_ slot: HomeSongSlot) {
+    private func loadMoreHomeSongsIfNeeded(_ index: Int) {
+        guard !musicConnector.showsChristmasHome else { return }
         guard activeTab == .home else { return }
         guard isHomeLoadingMore == false else { return }
         if visibleHomeSongs.count < 24 {
             ensureHomeHasEnoughSongsIfNeeded()
             return
         }
-        guard slot.id >= max(visibleHomeSongs.count - 10, 0) else { return }
+        guard index >= max(visibleHomeSongs.count - 10, 0) else { return }
 
         isHomeLoadingMore = true
         isHomeAppendingMore = true
@@ -928,6 +985,7 @@ struct ContentView: View {
     }
 
     private func ensureHomeHasEnoughSongsIfNeeded(targetCount: Int = 96) {
+        guard !musicConnector.showsChristmasHome else { return }
         guard activeTab == .home else { return }
         guard isHomeLoadingMore == false else { return }
         guard visibleHomeSongs.filter({ $0.isHomeSurfacePlayable && $0.isPlaceholder == false }).count < targetCount else { return }
@@ -990,6 +1048,7 @@ struct ContentView: View {
 
     @discardableResult
     private func appendHomeSongsWithFlip(_ additions: [DemoSong]) -> Int {
+        guard !musicConnector.showsChristmasHome else { return 0 }
         guard isHomeSurfaceVisible else {
             isHomeLoadingMore = false
             isHomeAppendingMore = false
@@ -1052,6 +1111,7 @@ struct ContentView: View {
 
     @discardableResult
     private func appendHomeSongsWithoutFlip(_ additions: [DemoSong]) -> Int {
+        guard !musicConnector.showsChristmasHome else { return 0 }
         guard additions.isEmpty == false else { return 0 }
         let additions = Array(additions.prefix(72))
         let currentHasOnlyLoadingCards = homeSongs.contains {
@@ -1084,8 +1144,19 @@ struct ContentView: View {
     }
 
     private func reshuffleHomeSongsWithFlip() {
-        guard isHomeSurfaceVisible, songs.count > 1 else { return }
-        registerHomeInteraction(resetDrift: false)
+        guard isHomeSurfaceVisible else { return }
+        if musicConnector.showsChristmasHome {
+            let current = visibleHomeSongs
+            guard current.count > 1 else { return }
+            // Sattolo shuffle moves every cover to a different slot.
+            var shuffled = current
+            for i in stride(from: shuffled.count - 1, through: 1, by: -1) {
+                shuffled.swapAt(i, Int.random(in: 0..<i))
+            }
+            startHomeFlip(to: shuffled, hapticStyle: .medium)
+            return
+        }
+        guard songs.count > 1 else { return }
         resetHomeFlipState()
         rememberTemporarilySkippedHomeSongs(visibleHomeSongs.prefix(48).map(\.id))
 
@@ -1127,8 +1198,12 @@ struct ContentView: View {
             let finalDelay = (timeline.map { $0.startMs }.max() ?? 0) + 760
             try? await Task.sleep(for: .milliseconds(max(0, finalDelay - lastStart)))
             guard !Task.isCancelled, homeFlipGeneration == generation else { return }
-            homeSongs = nextSongs
-            rememberRecentlyShownHomeSongs(nextSongs)
+            if musicConnector.showsChristmasHome {
+                christmasWallOrder = nextSongs
+            } else {
+                homeSongs = nextSongs
+                rememberRecentlyShownHomeSongs(nextSongs)
+            }
             resetHomeFlipState()
         }
     }
@@ -1515,42 +1590,6 @@ struct ContentView: View {
         homeRecentlyShownSongKeysRaw = Array(cappedKeys).joined(separator: "\n")
     }
 
-    private func registerHomeInteraction(resetDrift: Bool = true) {
-        guard isHomeSurfaceVisible, !economyMode else { return }
-        scheduleHomeIdleDrift(resetDrift: resetDrift)
-    }
-
-    private func scheduleHomeIdleDrift(resetDrift: Bool = true) {
-        homeIdleTask?.cancel()
-        if resetDrift, homeDriftAmount != 0 {
-            withAnimation(.smooth(duration: 0.32, extraBounce: 0.0)) {
-                homeDriftAmount = 0
-            }
-        }
-        homeIdleTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled else { return }
-            guard isHomeSurfaceVisible else { return }
-            withAnimation(.easeInOut(duration: 9)) { homeDriftAmount = 1 }
-            try? await Task.sleep(for: .seconds(9))
-            guard !Task.isCancelled, isHomeSurfaceVisible else { return }
-            withAnimation(.easeInOut(duration: 9)) { homeDriftAmount = 0 }
-        }
-    }
-
-    private func stopHomeDrift() {
-        homeIdleTask?.cancel()
-        homeIdleTask = nil
-        withAnimation(.smooth(duration: 0.32, extraBounce: 0.0)) {
-            homeDriftAmount = 0
-        }
-    }
-
-    private func homeDriftOffset(for column: Int) -> CGFloat {
-        let distance: CGFloat = 32 * homeDriftAmount
-        return column.isMultiple(of: 2) ? -distance : distance
-    }
-
     private func presentSettings() {
         isSettingsPresented = true
     }
@@ -1576,12 +1615,7 @@ private enum AppTab {
     case settings
 }
 
-private struct HomeSongSlot: Identifiable {
-    let id: Int
-    let row: Int
-    let column: Int
-    let song: DemoSong
-}
+
 
 private struct HomeFlipVariation {
     let delay: CGFloat
@@ -1590,6 +1624,60 @@ private struct HomeFlipVariation {
     let lift: CGFloat
 
     static let zero = HomeFlipVariation(delay: 0, durationScale: 1, tilt: 0, lift: 0)
+}
+
+private struct HomeColumnTranslation: GeometryEffect {
+    var phase: Double
+    let direction: CGFloat
+
+    var animatableData: Double {
+        get { phase }
+        set { phase = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        let travel = 16 * (1 - cos(phase * .pi / 9))
+        return ProjectionTransform(CGAffineTransform(translationX: 0, y: direction * travel))
+    }
+}
+
+private struct HomeColumnDrift: ViewModifier {
+    let column: Int
+    let active: Bool
+    @State private var phase = 0.0
+    @State private var phaseAtStart = 0.0
+    @State private var startTime: TimeInterval?
+
+    func body(content: Content) -> some View {
+        content
+            .modifier(HomeColumnTranslation(phase: phase, direction: column.isMultiple(of: 2) ? -1 : 1))
+            .task(id: active) {
+                // Freeze at the displayed position, not the animation's destination.
+                if let startTime {
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        phase = (phaseAtStart + ProcessInfo.processInfo.systemUptime - startTime)
+                            .truncatingRemainder(dividingBy: 18)
+                    }
+                    self.startTime = nil
+                }
+                guard active else { return }
+                do {
+                    try await Task.sleep(for: .seconds(4))
+                    phaseAtStart = phase
+                    let origin = ProcessInfo.processInfo.systemUptime
+                    startTime = origin
+                    var end = 18.0
+                    while !Task.isCancelled {
+                        let remaining = max(0, origin + end - ProcessInfo.processInfo.systemUptime)
+                        withAnimation(.linear(duration: remaining)) { phase = phaseAtStart + end }
+                        try await Task.sleep(for: .seconds(remaining))
+                        end += 18
+                    }
+                } catch { return }
+            }
+    }
 }
 
 private struct HomeCoverGravity {
@@ -1620,13 +1708,13 @@ private struct MusicMoodPreference: Equatable {
 
     var label: String {
         switch (energy, warmth) {
-        case let (e, w) where e > 0.38 && w > 0.18: return "热烈明亮"
-        case let (e, w) where e > 0.30 && w <= 0.18: return "清醒律动"
-        case let (e, w) where e < -0.30 && w < -0.12: return "冷静深夜"
-        case let (e, w) where e < -0.28 && w >= -0.12: return "柔软慢听"
-        case let (_, w) where w > 0.42: return "暖色流行"
-        case let (_, w) where w < -0.42: return "蓝调氛围"
-        default: return "自然流动"
+        case let (e, w) where e > 0.38 && w > 0.18: return String(localized: "Bright and upbeat")
+        case let (e, w) where e > 0.30 && w <= 0.18: return String(localized: "Bright beats")
+        case let (e, w) where e < -0.30 && w < -0.12: return String(localized: "Late-night calm")
+        case let (e, w) where e < -0.28 && w >= -0.12: return String(localized: "Soft and slow")
+        case let (_, w) where w > 0.42: return String(localized: "Warm pop")
+        case let (_, w) where w < -0.42: return String(localized: "Blue moods")
+        default: return String(localized: "Natural flow")
         }
     }
 
@@ -1687,10 +1775,10 @@ private enum HomeTimeMood: Equatable {
 
     var greeting: String {
         switch self {
-        case .morning: return "Good Morning"
-        case .afternoon: return "Good Afternoon"
-        case .evening: return "Good Evening"
-        case .lateNight: return "Late Night"
+        case .morning: return String(localized: "Good Morning")
+        case .afternoon: return String(localized: "Good Afternoon")
+        case .evening: return String(localized: "Good Evening")
+        case .lateNight: return String(localized: "Late Night")
         }
     }
 
@@ -1705,10 +1793,10 @@ private enum HomeTimeMood: Equatable {
 
     var recommendationLabel: String {
         switch self {
-        case .morning: return "早晨"
-        case .afternoon: return "下午"
-        case .evening: return "夜晚"
-        case .lateNight: return "深夜"
+        case .morning: return String(localized: "morning")
+        case .afternoon: return String(localized: "afternoon")
+        case .evening: return String(localized: "evening")
+        case .lateNight: return String(localized: "late night")
         }
     }
 
@@ -1773,17 +1861,26 @@ private struct GreetingBadge: View {
     let mood: HomeTimeMood
     let isPaused: Bool
 
+    private static let symbols = ["🎄", "☃️", "👼🏻", "🔔", "❄️", "gingerbread"]
+    @State private var order = symbols.shuffled()
+    @State private var index = 0
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 12.0, paused: isPaused)) { timeline in
             let phase = timeline.date.timeIntervalSinceReferenceDate
             let float = sin(phase * 1.6)
 
-            HStack(alignment: .top, spacing: 8) {
-                Text("🎄")
-                    .font(.system(size: 31, weight: .bold))
+            HStack(spacing: 8) {
+                Group {
+                    if order[index] == "gingerbread" {
+                        GingerbreadIcon()
+                    } else {
+                        Text(order[index]).font(.system(size: 31, weight: .bold))
+                    }
+                }
+                    .frame(width: 38, height: 38)
+                    .accessibilityHidden(true)
                     .scaleEffect(1 + float * 0.035)
                     .rotationEffect(.degrees(float * 3.5))
-                    .offset(y: 2 + float * 2)
 
                 Text(mood.greeting)
                     .font(.system(size: 34, weight: .black))
@@ -1793,6 +1890,47 @@ private struct GreetingBadge: View {
             }
             .frame(maxWidth: 310, alignment: .leading)
         }
+        .task(id: isPaused) {
+            guard !isPaused else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                if index + 1 < order.count {
+                    index += 1
+                } else {
+                    let previous = order[index]
+                    var next = Self.symbols.shuffled()
+                    if next.first == previous { next.swapAt(0, 1) }
+                    order = next
+                    index = 0
+                }
+            }
+        }
+    }
+}
+
+private struct GingerbreadIcon: View {
+    var body: some View {
+        Canvas { context, _ in
+            let cookie = Color(red: 0.78, green: 0.47, blue: 0.23)
+            var limbs = Path()
+            for (x, y) in [(5, 15), (26, 15), (10, 28), (21, 28)] {
+                limbs.move(to: CGPoint(x: 15.5, y: y < 20 ? 16 : 19))
+                limbs.addLine(to: CGPoint(x: x, y: y))
+            }
+            context.stroke(limbs, with: .color(cookie), style: StrokeStyle(lineWidth: 7, lineCap: .round))
+            context.fill(Path(ellipseIn: CGRect(x: 8, y: 1, width: 15, height: 15)), with: .color(cookie))
+            for x in [12, 18] {
+                context.fill(Path(ellipseIn: CGRect(x: x, y: 6, width: 2, height: 2)), with: .color(.white))
+            }
+            var smile = Path()
+            smile.move(to: CGPoint(x: 13, y: 10))
+            smile.addQuadCurve(to: CGPoint(x: 18, y: 10), control: CGPoint(x: 15.5, y: 13))
+            context.stroke(smile, with: .color(.white), lineWidth: 1.2)
+            for y in [16, 20] {
+                context.fill(Path(ellipseIn: CGRect(x: 14, y: y, width: 3, height: 3)), with: .color(.red))
+            }
+        }
+        .frame(width: 31, height: 32)
     }
 }
 
@@ -1853,7 +1991,11 @@ private struct PlaylistRecordShelf: View {
 
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var flight: PlaylistFlight?
+    @State private var closeBeamStart: Date?
+    @State private var closingShelf = false
+    @State private var entranceDiscProgress: CGFloat = 0
+    @State private var backdropVisible = false
+    @State private var playlistToPlayOnExit: String?
 
     @State private var browsingPosition: CGFloat?
     @State private var opening: CGFloat = 1
@@ -1926,6 +2068,21 @@ private struct PlaylistRecordShelf: View {
         }
     }
 
+    private func beginExit(playing playlistID: String? = nil) {
+        guard !closingShelf else { return }
+        playlistToPlayOnExit = playlistID
+        motionTask?.cancel()
+        closingTask?.cancel()
+        withAnimation(.easeOut(duration: 0.18)) { closingShelf = true }
+    }
+
+    private func finishExit() {
+        let playlistID = playlistToPlayOnExit
+        playlistToPlayOnExit = nil
+        onClose()
+        if let playlistID { connector.playHomePlaylist(playlistID) }
+    }
+
     init(connector: MusicConnectionManager, initialSelection: String? = nil, onClose: @escaping () -> Void) {
         self.connector = connector
         self.onClose = onClose
@@ -1935,7 +2092,7 @@ private struct PlaylistRecordShelf: View {
     var body: some View {
         GeometryReader { proxy in
             let step: CGFloat = 40
-            let options = connector.applePlaylistOptions
+            let options = connector.shelfPlaylistOptions
             let index = options.firstIndex { $0.id == selection } ?? 0
             let selected = options.indices.contains(index) ? options[index] : nil
             let position = browsingPosition ?? CGFloat(index)
@@ -1943,13 +2100,13 @@ private struct PlaylistRecordShelf: View {
             ZStack(alignment: .topTrailing) {
                 Rectangle()
                     .fill(.regularMaterial)
-                    .overlay(Color.black.opacity(flight == nil ? 0.14 : 0.76))
+                    .overlay(Color.black.opacity(closeBeamStart == nil ? 0.46 : 0.76))
                     .mask {
-                        if let flight, !reduceMotion {
+                        if let start = closeBeamStart, !reduceMotion {
                             TimelineView(.animation) { tick in
                                 GeometryReader { mask in
                                     Rectangle().fill(ShaderLibrary.playlistFog(
-                                        .float2(mask.size), .float(tick.date.timeIntervalSince(flight.start))))
+                                        .float2(mask.size), .float(tick.date.timeIntervalSince(start))))
                                 }
                             }
                             .transition(.identity)
@@ -1957,10 +2114,14 @@ private struct PlaylistRecordShelf: View {
                             Color.white.transition(.identity)
                         }
                     }
+                    .opacity(backdropVisible ? 1 : 0)
+                    .onAppear {
+                        withAnimation(.easeOut(duration: reduceMotion ? 0.12 : 0.36)) { backdropVisible = true }
+                    }
                     .ignoresSafeArea()
                 ZStack(alignment: .bottom) {
                     GeometryReader { stage in
-                        RecordRackScene(options: options, position: position, openIndex: options.firstIndex { $0.id == displayedRecordID } ?? index, opening: opening, confirmedID: reduceMotion ? nil : flight?.id, viewport: stage.size,
+                        RecordRackScene(options: options, position: position, openIndex: options.firstIndex { $0.id == displayedRecordID } ?? index, opening: opening, entranceDiscProgress: reduceMotion ? 1 : entranceDiscProgress, closingShelf: closingShelf, onCloseBeam: { closeBeamStart = Date() }, viewport: stage.size,
                                         reduceMotion: reduceMotion, artwork: connector.playlistArt)
                         .frame(width: stage.size.width, height: stage.size.height)
                         .contentShape(Rectangle())
@@ -1985,7 +2146,7 @@ private struct PlaylistRecordShelf: View {
                         }
                         .accessibilityElement(children: .ignore)
                         .accessibilityIdentifier("playlist-record-rack")
-                        .accessibilityLabel("黑胶唱片架")
+                        .accessibilityLabel(String(localized: "Record shelf"))
                         .accessibilityValue(selected?.displayTitle ?? "")
                         .accessibilityAdjustableAction { direction in
                             let target = index + (direction == .increment ? 1 : -1)
@@ -1994,20 +2155,17 @@ private struct PlaylistRecordShelf: View {
                     }
                     HStack(alignment: .top, spacing: 20 / displayScale) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(options.indices.contains(focus) ? options[focus].title : "播放列表")
+                            Text(options.indices.contains(focus) ? options[focus].title : String(localized: "Playlists"))
                                 .font(.title2.bold())
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text("\(options.indices.contains(focus) ? options[focus].count : 0) 首歌曲")
+                            Text(String(localized: "Tracks: \(String(describing: options.indices.contains(focus) ? options[focus].count : 0))"))
                                 .font(.subheadline)
                                 .foregroundStyle(.white.opacity(0.76))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .allowsHitTesting(false)
-                        Button("确认") {
-                            guard let selected, flight == nil else { return }
-                            withAnimation(.easeOut(duration: reduceMotion ? 0.12 : 0.24)) {
-                                flight = PlaylistFlight(id: selected.id)
-                            }
+                        Button(String(localized: "Confirm")) {
+                            if let selected { beginExit(playing: selected.id) }
                         }
                         .buttonStyle(.borderedProminent)
                         .buttonBorderShape(.capsule)
@@ -2017,7 +2175,7 @@ private struct PlaylistRecordShelf: View {
                         .disabled((selected?.count ?? 0) == 0 || browsingPosition != nil)
                         .fixedSize()
                     }
-                    .opacity(flight == nil ? 1 : 0)
+                    .opacity(!closingShelf ? 1 : 0)
                     .padding(.horizontal, 22)
                     .padding(.bottom, 16)
                     .padding(.top, 42)
@@ -2030,7 +2188,7 @@ private struct PlaylistRecordShelf: View {
                                 .init(color: .black.opacity(0.88), location: 0.32),
                                 .init(color: .black, location: 0.7)
                             ], startPoint: .top, endPoint: .bottom))
-                            .opacity(flight == nil ? 1 : 0)
+                            .opacity(!closingShelf ? 1 : 0)
                             .ignoresSafeArea(edges: .bottom)
                             .allowsHitTesting(false)
                     }
@@ -2046,31 +2204,45 @@ private struct PlaylistRecordShelf: View {
                             .init(color: .clear, location: 1)
                         ], startPoint: .top, endPoint: .bottom))
                         .frame(height: min(200, proxy.size.height * 0.26))
-                        .opacity(flight == nil ? 1 : 0)
+                        .opacity(!closingShelf ? 1 : 0)
                         .ignoresSafeArea(edges: .top)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-                .opacity(flight == nil || !reduceMotion ? 1 : 0)
-                Button(action: onClose) {
+                Button {
+                    beginExit()
+                } label: {
                     Image(systemName: "xmark.circle.fill").font(.title).padding()
                 }
-                .opacity(flight == nil ? 1 : 0)
-                .accessibilityLabel("关闭播放列表")
+                .opacity(!closingShelf ? 1 : 0)
+                .accessibilityLabel(String(localized: "Close playlists"))
             }
             .foregroundStyle(.white)
-            .allowsHitTesting(flight == nil)
+            .allowsHitTesting(!closingShelf)
             .onDisappear {
                 motionTask?.cancel()
                 closingTask?.cancel()
             }
-            .task(id: flight?.id) {
-                guard let flight else { return }
-                do {
-                    try await Task.sleep(for: .milliseconds(reduceMotion ? 140 : 2390))
-                } catch { return }
-                onClose()
-                connector.playHomePlaylist(flight.id)
+            .task(id: options.isEmpty) {
+                guard !options.isEmpty, entranceDiscProgress < 1 else { return }
+                if reduceMotion {
+                    entranceDiscProgress = 1
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                _ = await animateRack(seconds: 0.72) { entranceDiscProgress = $0 }
+            }
+            .task(id: closingShelf) {
+                guard closingShelf else { return }
+                guard reduceMotion || options.isEmpty else { return }
+                withAnimation(.easeOut(duration: 0.26)) { backdropVisible = false }
+                do { try await Task.sleep(for: .milliseconds(270)) } catch { return }
+                finishExit()
+            }
+            .task(id: closeBeamStart) {
+                guard closeBeamStart != nil else { return }
+                do { try await Task.sleep(for: .milliseconds(2390)) } catch { return }
+                finishExit()
             }
             .environment(\.colorScheme, .dark)
             .accessibilityAddTraits(.isModal)
@@ -2104,6 +2276,55 @@ private struct HomeSnowfall: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var start = Date()
 
+    @State private var drift = SnowDrift()
+
+    private final class SnowDrift {
+        private let motion = CMMotionManager()
+        private var offset = SIMD2<Double>.zero
+        private var velocity = SIMD2<Double>.zero
+        private var lastTime: TimeInterval?
+
+        func start(economy: Bool) {
+            guard motion.isDeviceMotionAvailable else { return }
+            motion.deviceMotionUpdateInterval = economy ? 1.0 / 30 : 1.0 / 60
+            if !motion.isDeviceMotionActive { motion.startDeviceMotionUpdates() }
+        }
+
+        func stop() {
+            motion.stopDeviceMotionUpdates()
+            offset = .zero
+            velocity = .zero
+            lastTime = nil
+        }
+
+        func sample() -> CGPoint {
+            guard let sample = motion.deviceMotion else { return .zero }
+            let now = sample.timestamp
+            let dt = min(0.08, max(0, now - (lastTime ?? now)))
+            lastTime = now
+            let acceleration = sample.userAcceleration
+            var force = SIMD2(-acceleration.x, acceleration.y)
+            let orientation = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }?.interfaceOrientation
+            switch orientation {
+            case .landscapeLeft: force = SIMD2(-force.y, force.x)
+            case .landscapeRight: force = SIMD2(force.y, -force.x)
+            case .portraitUpsideDown: force = -force
+            default: break
+            }
+            let steps = max(1, Int(ceil(dt * 120)))
+            let step = dt / Double(steps)
+            for axis in 0..<2 {
+                let input = abs(force[axis]) < 0.025 ? 0 : min(2, max(-2, force[axis]))
+                for _ in 0..<steps {
+                    velocity[axis] += (input * 2100 - offset[axis] * 22 - velocity[axis] * 5.8) * step
+                    offset[axis] += velocity[axis] * step
+                }
+            }
+            return CGPoint(x: 144 * tanh(offset.x / 72), y: 104 * tanh(offset.y / 52))
+        }
+    }
+
     private struct Flake {
         let x = CGFloat.random(in: 0..<1)
         let y = CGFloat.random(in: 0..<1)
@@ -2113,7 +2334,24 @@ private struct HomeSnowfall: View {
 
     private static let flakes = (0..<62).map { _ in Flake() }
 
+    // Between landing events the entire settled profile is identical.
+    private final class SnowProfileCache {
+        var bar = CGRect.null
+        var viewport = CGSize.zero
+        var resetTime: CGFloat = -1
+        var reduced = false
+        var validFrom: CGFloat = 0
+        var nextLanding: CGFloat = 0
+        var heights: [CGFloat] = []
+    }
+    @State private var snowCache = SnowProfileCache()
+
     private func snowHeights(on bar: CGRect, at time: CGFloat) -> [CGFloat] {
+        if snowCache.bar == bar, snowCache.viewport == viewport, snowCache.resetTime == resetTime,
+           snowCache.reduced == reduceMotion, time >= snowCache.validFrom, time < snowCache.nextLanding {
+            return snowCache.heights
+        }
+        var validUntil = CGFloat.infinity
         let ledge = bar.insetBy(dx: min(27, bar.height / 2), dy: 0)
         var bins = Array(repeating: CGFloat.zero, count: 64)
         guard ledge.width > 0, viewport.height > 0 else { return bins }
@@ -2125,23 +2363,37 @@ private struct HomeSnowfall: View {
             let first = (bar.minY - flake.y * span) / speed
             let low = max(0, Int(ceil((resetTime - first) / period)))
             let high = min(low + 4, Int(floor((time - first) / period)))
+            let next = max(low, high + 1)
+            if next <= low + 4 {
+                validUntil = min(validUntil, first + CGFloat(next) * period)
+            }
             guard high >= low else { continue }
             for n in low...high {
                 let hit = first + CGFloat(n) * period
                 let x = flake.x * viewport.width + sin(hit * 0.55 + flake.phase) * (5 + 9 * flake.depth)
                 guard ledge.minX...ledge.maxX ~= x else { continue }
+                if time - hit < 0.2 { validUntil = time }
                 bins[Int((x - ledge.minX) / ledge.width * 63)] += radius * min(1, (time - hit) * 5)
             }
         }
-        return bins.indices.map { i in
+        let heights: [CGFloat] = bins.indices.map { i in
             let mass = bins[max(0, i-1)] + bins[i] * 2 + bins[min(63, i+1)]
             return (reduceMotion ? 2 : 5 * (1 - exp(-mass / 8))) * min(1, CGFloat(min(i, 63-i)) / 4)
         }
+        snowCache.bar = bar
+        snowCache.viewport = viewport
+        snowCache.resetTime = resetTime
+        snowCache.reduced = reduceMotion
+        snowCache.validFrom = time
+        snowCache.nextLanding = validUntil
+        snowCache.heights = heights
+        return heights
     }
 
     var body: some View {
         TimelineView(.animation(minimumInterval: economyMode ? 1.0 / 15 : 1.0 / 30, paused: reduceMotion)) { tick in
             let time = reduceMotion ? 0 : CGFloat(max(0, tick.date.timeIntervalSince(start)))
+            let sway = reduceMotion ? CGPoint.zero : drift.sample()
             Canvas { context, size in
                 guard size.height > 0 else { return }
                 let ledge = bar.insetBy(dx: min(27, bar.height / 2), dy: 0)
@@ -2152,7 +2404,7 @@ private struct HomeSnowfall: View {
                     let y = (flake.y * span + time * (18 + 38 * flake.depth))
                         .truncatingRemainder(dividingBy: span) - radius
                     let x = flake.x * size.width + sin(time * 0.55 + flake.phase) * (5 + 9 * flake.depth)
-                    if canSettle {
+                    if canSettle && y + radius >= bar.minY {
                         let speed = 18 + 38 * flake.depth
                         let period = span / speed
                         var first = (bar.minY - flake.y * span) / speed
@@ -2160,9 +2412,13 @@ private struct HomeSnowfall: View {
                         let cycle = floor((time - first) / period)
                         let hitTime = first + cycle * period
                         let impactX = flake.x * size.width + sin(hitTime * 0.55 + flake.phase) * (5 + 9 * flake.depth)
-                        if y + radius >= bar.minY && impactX >= ledge.minX && impactX <= ledge.maxX { continue }
+                        if impactX >= ledge.minX && impactX <= ledge.maxX { continue }
                     }
-                    let rect = CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius)
+                    // Ease into the existing landing point so the mound stays attached to the bar.
+                    let landing = canSettle && x >= ledge.minX && x <= ledge.maxX
+                        ? min(1, abs(bar.minY - y - radius) / max(72, abs(sway.y))) : 1
+                    let response = (0.32 + 0.68 * flake.depth) * landing
+                    let rect = CGRect(x: x + sway.x * response - radius, y: y + sway.y * response - radius, width: 2 * radius, height: 2 * radius)
                     context.fill(Path(ellipseIn: rect), with: .color(.white.opacity(0.38 + 0.52 * flake.depth)))
                 }
                 if canSettle {
@@ -2191,6 +2447,14 @@ private struct HomeSnowfall: View {
                 }
             }
         }
+        .onAppear { if !reduceMotion { drift.start(economy: economyMode) } }
+        .onDisappear { drift.stop() }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced { drift.stop() } else { drift.start(economy: economyMode) }
+        }
+        .onChange(of: economyMode) { _, economy in
+            if !reduceMotion { drift.start(economy: economy) }
+        }
         .onChange(of: Surface(id: songID, frame: bar)) { old, new in
             guard old.id != new.id else { return }
             let time = CGFloat(max(0, Date().timeIntervalSince(start)))
@@ -2202,11 +2466,6 @@ private struct HomeSnowfall: View {
             resetTime = time
         }
     }
-}
-
-private struct PlaylistFlight {
-    let start = Date()
-    let id: String
 }
 
 private struct RackScrollInput: UIViewRepresentable {
@@ -2224,6 +2483,14 @@ private struct RackScrollInput: UIViewRepresentable {
         var browsing = false
         var lastIndex: Int?
         private var dragStartY: CGFloat = 0
+        private weak var scrollView: UIScrollView?
+        private var displayLink: CADisplayLink?
+        private var destination = 0
+        private var releaseVelocity: CGFloat = 0
+        private var releaseY: CGFloat = 0
+        private var settleStart: CFTimeInterval = 0
+        private var duration: CFTimeInterval = 0
+        private var interrupted = false
         private var crossedIndex = 0
         private var lastTick: CFTimeInterval = 0
         private let tick = UISelectionFeedbackGenerator()
@@ -2237,15 +2504,24 @@ private struct RackScrollInput: UIViewRepresentable {
             guard let view = recognizer.view as? UIScrollView else { return }
             switch recognizer.state {
             case .began:
+                interrupted = displayLink != nil
+                cancelSettle()
                 input.onContact(true)
             case .ended, .cancelled:
                 input.onContact(false)
-                if !browsing { input.onStop(boundedIndex(view.contentOffset.y)) }
+                if interrupted && !view.isDragging {
+                    interrupted = false
+                    destination = boundedIndex(view.contentOffset.y)
+                    releaseVelocity = 0
+                    settle(view)
+                } else if !browsing { input.onStop(boundedIndex(view.contentOffset.y)) }
             default: break
             }
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            interrupted = false
+            cancelSettle()
             dragStartY = scrollView.contentOffset.y
             crossedIndex = boundedIndex(dragStartY)
             tick.prepare()
@@ -2281,7 +2557,10 @@ private struct RackScrollInput: UIViewRepresentable {
             let allowance = min(input.step * 0.55, max(0, travel - input.step * 0.4) * 0.26)
             let projected = targetContentOffset.pointee.y - release
             let carry = min(allowance, max(-allowance, projected))
-            targetContentOffset.pointee.y = CGFloat(boundedIndex(release + carry)) * input.step
+            destination = boundedIndex(release + carry)
+            releaseVelocity = velocity.y * 1000
+            // Own the release trajectory so slow drags and flicks settle on the same curve.
+            targetContentOffset.pointee.y = release
         }
 
         private func boundedIndex(_ y: CGFloat) -> Int {
@@ -2300,17 +2579,47 @@ private struct RackScrollInput: UIViewRepresentable {
             input.onStop(index)
         }
 
-        func scrollViewDidEndDecelerating(_ view: UIScrollView) { finish(view) }
         func scrollViewDidEndDragging(_ view: UIScrollView, willDecelerate: Bool) {
-            if !willDecelerate {
-                let target = CGFloat(boundedIndex(view.contentOffset.y)) * input.step
-                if abs(target - view.contentOffset.y) > 0.5 {
-                    view.setContentOffset(CGPoint(x: 0, y: target), animated: true)
-                } else { finish(view) }
-            }
+            settle(view)
         }
-        func scrollViewDidEndScrollingAnimation(_ view: UIScrollView) {
-            if browsing && !view.isDragging { finish(view) }
+
+        func cancelSettle() {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+
+        private func settle(_ view: UIScrollView) {
+            cancelSettle()
+            scrollView = view
+            releaseY = view.contentOffset.y
+            let distance = abs(CGFloat(destination) * input.step - releaseY)
+            if UIAccessibility.isReduceMotionEnabled || (distance < 0.05 && abs(releaseVelocity) < 1) {
+                view.contentOffset.y = CGFloat(destination) * input.step
+                finish(view)
+                return
+            }
+            duration = 0.30 + 0.12 * min(1, distance / input.step)
+            settleStart = CACurrentMediaTime()
+            let link = CADisplayLink(target: self, selector: #selector(advanceSettle))
+            displayLink = link
+            link.add(to: .main, forMode: .common)
+        }
+
+        @objc private func advanceSettle() {
+            guard let view = scrollView, !view.isDragging else { cancelSettle(); return }
+            let goal = CGFloat(min(destination, max(0, input.count - 1))) * input.step
+            let t = min(1, (CACurrentMediaTime() - settleStart) / duration)
+            let remaining = 1 - t
+            let distance = goal - releaseY
+            // Cubic Hermite: carry a bounded release velocity and arrive with zero velocity.
+            let limit = max(input.step * 0.25, abs(distance) * 2.4)
+            let tangent = min(limit, max(-limit, releaseVelocity * duration))
+            let offset = releaseY + distance * t * t * (3 - 2 * t) + tangent * t * remaining * remaining
+            view.setContentOffset(CGPoint(x: 0, y: offset), animated: false)
+            if t >= 1 {
+                cancelSettle()
+                finish(view)
+            }
         }
     }
 
@@ -2331,6 +2640,11 @@ private struct RackScrollInput: UIViewRepresentable {
         return view
     }
 
+    static func dismantleUIView(_ view: UIScrollView, coordinator: Coordinator) {
+        coordinator.cancelSettle()
+        view.delegate = nil
+    }
+
     func updateUIView(_ view: UIScrollView, context: Context) {
         let driver = context.coordinator
         driver.input = self
@@ -2348,15 +2662,44 @@ private struct RecordRackScene: UIViewRepresentable {
     var position: CGFloat
     let openIndex: Int
     var opening: CGFloat
-    let confirmedID: String?
+    let entranceDiscProgress: CGFloat
+    let closingShelf: Bool
+    let onCloseBeam: () -> Void
     let viewport: CGSize
     let reduceMotion: Bool
     let artwork: (String) -> MPMediaItemArtwork?
 
+    final class Jacket {
+        let source: MPMediaItemArtwork?
+        let title: String
+        let image: UIImage
+        let tint: UIColor
+        let label: UIImage
+
+        init(source: MPMediaItemArtwork?, option: MusicPlaylistOption, image: UIImage) {
+            self.source = source
+            title = option.title
+            self.image = image
+            let color = image.magicAverageColor
+            tint = color ?? .lightGray
+            label = RecordRackScene.spineLabel(option, image: image, paper: color ?? .darkGray)
+        }
+    }
+
     final class Coordinator {
+        let jackets: NSCache<NSString, Jacket> = {
+            let cache = NSCache<NSString, Jacket>()
+            cache.countLimit = 32
+            cache.totalCostLimit = 24 * 1024 * 1024
+            return cache
+        }()
+        var particles: RecordDustRenderer?
         var records: [String: SCNNode] = [:]
         let camera = SCNNode()
-        var fractured = false
+        var lastReveal: [String: Float] = [:]
+        var previousReduceMotion: Bool?
+        var hasStartedExit = false
+        var hasEntered = false
         var spillTint = SCNVector3Zero
     }
 
@@ -2364,6 +2707,7 @@ private struct RecordRackScene: UIViewRepresentable {
 
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView()
+        context.coordinator.particles = RecordDustRenderer(device: view.device)
         let scene = SCNScene()
         scene.background.contents = UIColor.clear
         view.backgroundColor = .clear
@@ -2398,18 +2742,55 @@ private struct RecordRackScene: UIViewRepresentable {
     func updateUIView(_ view: SCNView, context: Context) {
         guard let root = view.scene?.rootNode else { return }
         let state = context.coordinator
-        if let confirmedID, let selected = state.records[confirmedID] {
-            if !state.fractured {
-                state.fractured = true
-                fracture(selected, in: view, records: state.records)
+        if closingShelf {
+            guard !state.hasStartedExit else { return }
+            state.hasStartedExit = true
+            guard !reduceMotion else {
+                UIView.animate(withDuration: 0.18) { view.alpha = 0 }
+                return
+            }
+            guard options.indices.contains(openIndex), state.records[options[openIndex].id] != nil else {
+                if !options.isEmpty { DispatchQueue.main.async { onCloseBeam() } }
+                return
+            }
+            let height = 2.4 * viewport.height / max(1, viewport.width) + 2
+            for (index, option) in options.enumerated() {
+                guard let node = state.records[option.id] else { continue }
+                if index == openIndex {
+                    let left = SCNAction.moveBy(x: -4 / CGFloat(node.scale.x), y: 0, z: 0, duration: 0.46)
+                    left.timingMode = .easeInEaseOut
+                    for part in node.childNodes where part.name == "sleeve" || part.name == "spine" {
+                        part.runAction(left)
+                    }
+                    let discX = node.childNode(withName: "disc", recursively: false)?.position.x ?? 0
+                    let center = SCNAction.move(to: SCNVector3(-discX * node.scale.x, 0, node.position.z), duration: 0.44)
+                    center.timingMode = .easeInEaseOut
+                    node.runAction(.sequence([.wait(duration: 0.46), center])) {
+                        DispatchQueue.main.async {
+                            guard view.window != nil else { return }
+                            for part in node.childNodes where part.name == "sleeve" || part.name == "spine" {
+                                part.isHidden = true
+                            }
+                            emitRecordParticles(node, in: view, renderer: state.particles)
+                            onCloseBeam()
+                        }
+                    }
+                } else {
+                    let retreat = SCNAction.moveBy(x: 0, y: index < openIndex ? height : -height, z: 0, duration: 0.55)
+                    retreat.timingMode = .easeInEaseOut
+                    node.runAction(retreat)
+                }
             }
             return
         }
         guard !options.isEmpty else {
             for node in state.records.values { node.removeFromParentNode() }
             state.records.removeAll()
+            state.lastReveal.removeAll()
             return
         }
+        let entering = !state.hasEntered && !reduceMotion
+        state.hasEntered = true
         let focus = min(options.count - 1, max(0, Int(position.rounded())))
         let rowPitch: Float = 0.31
         // Fit the fully opened sleeve and disc to the horizontal camera frustum.
@@ -2430,6 +2811,8 @@ private struct RecordRackScene: UIViewRepresentable {
         let sleeveScale = 1.23 + (openScale - 1.23) * amount
         let edgeHeight = sleeveScale * (0.79 * edgeFraction + 0.016 * sin(openTilt))
         let clearance = max(expandedClearance * edgeFraction, edgeHeight + 0.04 - rowPitch)
+        let entrance = Float(entranceDiscProgress)
+        let sleeveTravel = entrance * (2 - entrance)
         let openCenterX = -halfWidth + openScale * (0.79 + sleeveProjection * 0.016)
         let halfHeight = 1.60 * viewport.height / max(1, viewport.width)
         let radius = Int(ceil(halfHeight / CGFloat(rowPitch))) + 2
@@ -2440,7 +2823,10 @@ private struct RecordRackScene: UIViewRepresentable {
         let ids = Set(visible.map { options[$0].id })
         for id in state.records.keys.filter({ !ids.contains($0) }) {
             state.records.removeValue(forKey: id)?.removeFromParentNode()
+            state.lastReveal.removeValue(forKey: id)
         }
+        let motionPreferenceChanged = state.previousReduceMotion != reduceMotion
+        state.previousReduceMotion = reduceMotion
         for i in visible {
             let option = options[i]
             let node: SCNNode
@@ -2448,7 +2834,7 @@ private struct RecordRackScene: UIViewRepresentable {
             else {
                 let pixelWidth = max(1, viewport.width * view.contentScaleFactor)
                 let corner = 8 * CGFloat(2 * halfView / openScale) / pixelWidth
-                node = makeRecord(option, cornerRadius: corner)
+                node = makeRecord(option, cornerRadius: corner, cache: state.jackets)
                 root.addChildNode(node)
                 state.records[option.id] = node
             }
@@ -2457,14 +2843,37 @@ private struct RecordRackScene: UIViewRepresentable {
             let centered = proximity * proximity * (3 - 2 * proximity)
             let pull = i == openIndex ? Float(opening) : 0
             let side: Float = i == openIndex ? 0 : (i < openIndex ? -1 : 1)
-            node.position = SCNVector3(openCenterX * pull, -distance * rowPitch - side * clearance,
+            node.position = SCNVector3(openCenterX * pull * sleeveTravel, -distance * rowPitch - side * clearance,
                                        0.41 * pull - 0.18 * (1 - centered) * Float(opening))
+            if entering {
+                let isCenter = i == focus
+                let delay = isCenter ? 0.06 : 0.15 + min(0.12, Double(abs(i - focus)) * 0.018)
+                node.opacity = 0
+                let fade = SCNAction.fadeIn(duration: isCenter ? 0.44 : 0.52)
+                fade.timingMode = .easeInEaseOut
+                node.runAction(.sequence([.wait(duration: delay), fade]))
+                if !isCenter {
+                    let slide = CABasicAnimation(keyPath: "position")
+                    slide.isAdditive = true
+                    let offset = Float(halfHeight) * (i < focus ? 1 : -1)
+                    slide.fromValue = NSValue(scnVector3: SCNVector3(0, offset, 0))
+                    slide.toValue = NSValue(scnVector3: SCNVector3Zero)
+                    slide.duration = 0.68
+                    slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.76, 0.24, 1)
+                    node.addAnimation(slide, forKey: "rackEntrance")
+                }
+            }
             let scale = 1.23 + (openScale - 1.23) * pull
             node.scale = SCNVector3(scale, scale, scale)
             // Parallel sleeves share one vanishing point at the selection line.
             node.eulerAngles.x = i == openIndex ? openTilt : .pi / 2
+            let reveal = max(0, (pull - 0.12) / 0.88) * Float(entranceDiscProgress)
+            // Transform the rack every frame, but only update disc materials when the pull changes.
+            if reveal == 0, state.lastReveal[option.id] == 0, !motionPreferenceChanged { continue }
+            state.lastReveal[option.id] = reveal
             guard let disc = node.childNode(withName: "disc", recursively: false) else { continue }
-            let reveal = max(0, (pull - 0.12) / 0.88)
+            // Roll clockwise as the pressing clears its sleeve; steady spin continues on the parent.
+            disc.childNode(withName: "pressing", recursively: false)?.eulerAngles.z = Float(1 - entranceDiscProgress) * 0.85
             disc.position.x = 0.69 * reveal * (2 - reveal)
             if let shadow = node.childNode(withName: "discShadow", recursively: false) {
                 shadow.position = SCNVector3(disc.position.x + 0.025, -0.064, -0.045)
@@ -2495,7 +2904,7 @@ private struct RecordRackScene: UIViewRepresentable {
                 disc.removeAction(forKey: "spin")
             }
         }
-        let reveal = max(0, (amount - 0.12) / 0.88)
+        let reveal = max(0, (amount - 0.12) / 0.88) * Float(entranceDiscProgress)
         for i in visible {
             let distance = Float(abs(i - openIndex))
             let spill = distance == 0 ? 0 : 0.39 * reveal * reveal * exp(0.76 * (1 - distance))
@@ -2508,171 +2917,29 @@ private struct RecordRackScene: UIViewRepresentable {
         }
     }
 
-    private func fracture(_ selected: SCNNode, in view: SCNView, records: [String: SCNNode]) {
+    private func emitRecordParticles(_ selected: SCNNode, in view: SCNView, renderer: RecordDustRenderer?) {
         // Capture the selected geometry alone, preserving its exact projected silhouette and heatwave.
-        let others = records.values.filter { $0 !== selected }
-        SCNTransaction.begin()
-        SCNTransaction.disableActions = true
-        for node in others { node.isHidden = true }
-        SCNTransaction.commit()
-        SCNTransaction.flush()
-        let image = view.snapshot()
-        selected.isHidden = true
-        for node in others {
-            node.isHidden = false
-            node.runAction(.fadeOut(duration: 0.32))
+        guard let scene = view.scene, let camera = view.pointOfView else { return }
+        let captureScene = SCNScene()
+        captureScene.background.contents = UIColor.clear
+        let captureCamera = camera.clone()
+        captureScene.rootNode.addChildNode(captureCamera)
+        for light in scene.rootNode.childNodes where light.light != nil {
+            captureScene.rootNode.addChildNode(light.clone())
         }
-        guard let pixels = image.cgImage else { return }
-        let screen = view.bounds
-        let overlay = UIView(frame: screen)
-        overlay.isUserInteractionEnabled = false
-        overlay.backgroundColor = .clear
-        // Keep the capture in rack coordinates but let its trails cross the safe area.
+        captureScene.rootNode.addChildNode(selected.clone())
+        let capture = SCNRenderer(device: view.device, options: nil)
+        capture.scene = captureScene
+        capture.pointOfView = captureCamera
+        let image = capture.snapshot(atTime: view.sceneTime, with: view.bounds.size, antialiasingMode: .multisampling2X)
+        UIView.animate(withDuration: 0.84, delay: 0.03, options: [.curveEaseInOut]) {
+            view.alpha = 0
+        }
         let host = view.window as UIView? ?? view
-        overlay.frame = view.convert(screen, to: host)
-        host.addSubview(overlay)
-        let top = overlay.convert(host.bounds.origin, from: host).y
-        let intake = CGPoint(x: screen.midX, y: top - 5)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) { overlay.removeFromSuperview() }
-        let height = screen.width * 0.77
-        let area = CGRect(x: 0, y: screen.midY - height / 2, width: screen.width, height: height)
-        // Sample the captured alpha so transparent corners never emit dust.
-        let sampleWidth = 96
-        let sampleHeight = max(1, Int(CGFloat(sampleWidth) * screen.height / screen.width))
-        let sampler = CGContext(data: nil, width: sampleWidth, height: sampleHeight, bitsPerComponent: 8,
-                                bytesPerRow: sampleWidth * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        sampler?.draw(pixels, in: CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
-        let rgba = sampler?.data?.assumingMemoryBound(to: UInt8.self)
-        var random = SystemRandomNumberGenerator()
-        let columns = 5, rows = 3
-        func vertex(_ x: Int, _ y: Int) -> CGPoint {
-            let j = CGFloat(x * 23 + y * 17)
-            let dx = x == 0 || x == columns ? 0 : 0.29 * sin(j)
-            let dy = y == 0 || y == rows ? 0 : 0.28 * cos(j * 1.7)
-            return CGPoint(x: area.minX + area.width * (CGFloat(x) + dx) / CGFloat(columns),
-                           y: area.minY + area.height * (CGFloat(y) + dy) / CGFloat(rows))
-        }
-        for y in 0..<rows {
-            for x in 0..<columns {
-                let a = vertex(x, y), b = vertex(x + 1, y)
-                let c = vertex(x + 1, y + 1), d = vertex(x, y + 1)
-                let triangles = (x + y).isMultiple(of: 2) ? [[a,b,c], [a,c,d]] : [[a,b,d], [b,c,d]]
-                for points in triangles {
-                    let path = UIBezierPath()
-                    path.move(to: points[0])
-                    path.addLine(to: points[1])
-                    path.addLine(to: points[2])
-                    path.close()
-                    let bounds = path.bounds
-                    guard bounds.width > 0, bounds.height > 0 else { continue }
-                    let local = UIBezierPath(cgPath: path.cgPath)
-                    local.apply(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
-                    let mask = CAShapeLayer()
-                    mask.frame = CGRect(origin: .zero, size: bounds.size)
-                    mask.path = local.cgPath
-                    let shard = CALayer()
-                    shard.bounds = CGRect(origin: .zero, size: bounds.size)
-                    shard.contents = pixels
-                    shard.contentsRect = CGRect(x: bounds.minX / screen.width, y: bounds.minY / screen.height,
-                                                width: bounds.width / screen.width, height: bounds.height / screen.height)
-                    shard.mask = mask
-                    let center = CGPoint(x: bounds.midX, y: bounds.midY)
-                    shard.position = center
-                    overlay.layer.addSublayer(shard)
-                    let dx = (center.x - area.midX) / area.width
-                    let dy = (center.y - area.midY) / max(1, area.height)
-                    let split = CGPoint(x: center.x + dx * 8, y: center.y + dy * 7)
-                    let release = 0.12 + 0.42 * Double(dy + 0.5)
-                    let splitMotion = CABasicAnimation(keyPath: "position")
-                    splitMotion.fromValue = center
-                    splitMotion.toValue = split
-                    splitMotion.duration = release
-                    splitMotion.fillMode = .forwards
-                    splitMotion.timingFunction = .init(name: .easeOut)
-                    let fade = CABasicAnimation(keyPath: "opacity")
-                    fade.fromValue = 1
-                    fade.toValue = 0
-                    fade.beginTime = release
-                    fade.duration = 0.22
-                    let motion = CAAnimationGroup()
-                    motion.animations = [splitMotion, fade]
-                    motion.duration = release + fade.duration
-                    motion.fillMode = .forwards
-                    motion.isRemovedOnCompletion = false
-                    shard.add(motion, forKey: "fracture")
-
-                    for grainIndex in 0..<16 {
-                        let u = sqrt(CGFloat.random(in: 0...1, using: &random))
-                        let v = CGFloat.random(in: 0...1, using: &random)
-                        let source = CGPoint(x: points[0].x * (1-u) + u * ((1-v)*points[1].x + v*points[2].x),
-                                             y: points[0].y * (1-u) + u * ((1-v)*points[1].y + v*points[2].y))
-                        let sx = min(sampleWidth-1, max(0, Int(source.x / screen.width * CGFloat(sampleWidth))))
-                        let sy = min(sampleHeight-1, max(0, Int(source.y / screen.height * CGFloat(sampleHeight))))
-                        guard let rgba else { continue }
-                        let pixel = rgba.advanced(by: (sy * sampleWidth + sx) * 4)
-                        guard pixel[3] > 18 else { continue }
-                        let grain = CALayer()
-                        let diameter = CGFloat.random(in: 1.2...3.2, using: &random)
-                        grain.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
-                        grain.cornerRadius = diameter / 2
-                        let color = UIColor(red: 0.60 + 0.4 * CGFloat(pixel[0])/255,
-                                            green: 0.56 + 0.44 * CGFloat(pixel[1])/255,
-                                            blue: 0.65 + 0.35 * CGFloat(pixel[2])/255, alpha: 1)
-                        grain.backgroundColor = color.cgColor
-                        grain.opacity = 0
-                        overlay.layer.addSublayer(grain)
-                        let start = CGPoint(x: source.x + split.x - center.x, y: source.y + split.y - center.y)
-                        let drift = CGFloat.random(in: -20...20, using: &random)
-                        let path = UIBezierPath()
-                        path.move(to: start)
-                        // The flow narrows beneath the top edge, then exits the display.
-                        let throat = CGPoint(x: intake.x + drift * 0.11, y: intake.y + 7)
-                        path.addCurve(to: throat,
-                                      controlPoint1: CGPoint(x: start.x + drift * 0.3, y: start.y - screen.height * 0.10),
-                                      controlPoint2: CGPoint(x: throat.x, y: intake.y + screen.height * 0.12))
-                        path.addLine(to: CGPoint(x: intake.x + drift * 0.10, y: intake.y))
-                        if grainIndex.isMultiple(of: 5) {
-                            let filament = CAShapeLayer()
-                            filament.path = path.cgPath
-                            filament.fillColor = nil
-                            filament.strokeColor = color.withAlphaComponent(0.55).cgColor
-                            filament.lineWidth = 0.85
-                            filament.strokeEnd = 0
-                            overlay.layer.insertSublayer(filament, below: grain)
-                            let head = CABasicAnimation(keyPath: "strokeEnd")
-                            head.fromValue = 0
-                            head.toValue = 1
-                            head.duration = 0.52
-                            head.fillMode = .forwards
-                            let tail = CABasicAnimation(keyPath: "strokeStart")
-                            tail.fromValue = 0
-                            tail.toValue = 1
-                            tail.beginTime = 0.13
-                            tail.duration = 0.52
-                            let stream = CAAnimationGroup()
-                            stream.animations = [head, tail]
-                            stream.beginTime = filament.convertTime(CACurrentMediaTime(), from: nil) + release
-                            stream.duration = 0.65
-                            filament.add(stream, forKey: "stream")
-                        }
-                        let lift = CAKeyframeAnimation(keyPath: "position")
-                        lift.path = path.cgPath
-                        lift.calculationMode = .paced
-                        lift.timingFunction = CAMediaTimingFunction(controlPoints: 0.48, 0, 0.91, 0.70)
-                        let light = CAKeyframeAnimation(keyPath: "opacity")
-                        light.values = [0, 0.96, 0.84, 0.90]
-                        light.keyTimes = [0, 0.13, 0.94, 1]
-                        let dust = CAAnimationGroup()
-                        dust.animations = [lift, light]
-                        dust.beginTime = grain.convertTime(CACurrentMediaTime(), from: nil) + release + Double.random(in: 0...0.09, using: &random)
-                        dust.duration = Double.random(in: 0.60...0.72, using: &random)
-                        dust.fillMode = .forwards
-                        dust.isRemovedOnCompletion = false
-                        grain.add(dust, forKey: "dust")
-                    }
-                }
-            }
+        let tint = selected.childNode(withName: "pressing", recursively: true)?.geometry?.firstMaterial?.emission.contents as? UIColor ?? .white
+        if let pixels = image.cgImage,
+           renderer?.show(pixels, in: host, source: view.convert(view.bounds, to: host), color: tint) == true {
+            selected.isHidden = true
         }
     }
 
@@ -2706,9 +2973,25 @@ private struct RecordRackScene: UIViewRepresentable {
     _surface.emission.rgb += reflectedTint * (0.16 + _surface.diffuse.rgb) * smoothstep(0.12, 0.9, _surface.diffuseTexcoord.x);
     """
 
-    private func makeRecord(_ option: MusicPlaylistOption, cornerRadius: CGFloat) -> SCNNode {
-        let cover = artwork(option.id)?.image(at: CGSize(width: 420, height: 420))
-        let jacketImage = cover ?? Self.placeholder(option.title)
+    private func makeRecord(_ option: MusicPlaylistOption, cornerRadius: CGFloat, cache: NSCache<NSString, Jacket>) -> SCNNode {
+        let key = option.id as NSString
+        let source = artwork(option.id)
+        let jacket: Jacket
+        if let cached = cache.object(forKey: key), cached.source === source, cached.title == option.title {
+            jacket = cached
+        } else {
+            let cover = option.id == MusicPlaylistOption.christmas.id
+                ? UIImage(named: "ChristmasSleeve")
+                : source?.image(at: CGSize(width: 420, height: 420))
+            jacket = Jacket(source: source, option: option, image: cover ?? Self.placeholder(option.title))
+            // Retry a temporarily unavailable cover when the record next enters view.
+            if source == nil || cover != nil {
+                let bytes = [jacket.image, jacket.label].compactMap(\.cgImage)
+                    .reduce(0) { $0 + $1.bytesPerRow * $1.height }
+                cache.setObject(jacket, forKey: key, cost: bytes)
+            }
+        }
+        let jacketImage = jacket.image
         let root = SCNNode()
         let ink = material(.white)
         ink.diffuse.contents = jacketImage
@@ -2728,15 +3011,16 @@ private struct RecordRackScene: UIViewRepresentable {
         let strip = SCNBox(width: 1.58 - 2 * cornerRadius, height: 0.008, length: 0.031, chamferRadius: 0.001)
         let title = material(.white)
         title.lightingModel = .constant
-        title.diffuse.contents = Self.spineLabel(option, image: jacketImage)
+        title.diffuse.contents = jacket.label
         strip.materials = [edge, edge, edge, edge, title, edge]
         let top = SCNNode(geometry: strip)
+        top.name = "spine"
         top.position.y = 0.784
         root.addChildNode(top)
 
         let disc = SCNNode()
         disc.name = "disc"
-        let tint = jacketImage.magicAverageColor ?? .lightGray
+        let tint = jacket.tint
         let film = material(tint)
         film.diffuse.contents = Self.grooves
         film.multiply.contents = tint
@@ -2832,9 +3116,8 @@ private struct RecordRackScene: UIViewRepresentable {
         return root
     }
 
-    private static func spineLabel(_ option: MusicPlaylistOption, image: UIImage) -> UIImage {
+    private static func spineLabel(_ option: MusicPlaylistOption, image: UIImage, paper: UIColor) -> UIImage {
         let size = CGSize(width: 840, height: 60)
-        let paper = image.magicAverageColor ?? .darkGray
         var white: CGFloat = 0
         paper.getWhite(&white, alpha: nil)
         let ink: UIColor = white > 0.55 ? .black : .white
@@ -2923,11 +3206,11 @@ private struct InitialLibraryLoadingOverlay: View {
 
                 VStack(spacing: 10) {
                     VStack(spacing: 5) {
-                        Text("正在加载曲库")
+                        Text(String(localized: "Loading your library"))
                             .font(.system(size: 20, weight: .black))
                             .foregroundStyle(.white)
 
-                        Text("正在准备可播放歌曲")
+                        Text(String(localized: "Preparing songs"))
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.58))
                     }
@@ -2951,7 +3234,7 @@ private struct ProfilePage: View {
     var body: some View {
         VStack(spacing: 0) {
                 HStack {
-                    Text("设置")
+                    Text(String(localized: "Settings"))
                         .font(.title2.bold())
                         .foregroundStyle(.white)
                     Spacer()
@@ -2963,7 +3246,7 @@ private struct ProfilePage: View {
                             .frame(width: 44, height: 44)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("关闭设置")
+                    .accessibilityLabel(String(localized: "Close settings"))
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 18)
@@ -2971,9 +3254,9 @@ private struct ProfilePage: View {
 
                 SettingsContentStack(connector: connector) {
                     MusicConnectionControl(
-                        connectTitle: "连接 Apple Music",
-                        connectedTitle: "Apple Music 已连接",
-                        disconnectTitle: "登出 Apple Music",
+                        connectTitle: String(localized: "Connect Apple Music"),
+                        connectedTitle: String(localized: "Apple Music connected"),
+                        disconnectTitle: String(localized: "Disconnect Apple Music"),
                         subtitle: connector.appleMusicStatusText,
                         systemName: "music.note.list",
                         tint: Color(red: 1.0, green: 0.18, blue: 0.35),
@@ -2993,8 +3276,8 @@ private struct ProfilePage: View {
 
                     Toggle(isOn: $duoOuterLayoutEnabled) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Duo 外屏布局").font(.headline)
-                            Text("四列错位封面，右侧队列与设置")
+                            Text(String(localized: "Duo outer display layout")).font(.headline)
+                            Text(String(localized: "Four staggered columns, with queue and settings on the right"))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -3005,8 +3288,8 @@ private struct ProfilePage: View {
 
                     Toggle(isOn: $homeEasterEggEnabled) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("首页彩蛋").font(.headline)
-                            Text("圣诞飘雪").font(.caption).foregroundStyle(.secondary)
+                            Text(String(localized: "Home screen Easter eggs")).font(.headline)
+                            Text(String(localized: "Christmas snowfall")).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     .tint(Color(red: 0.76, green: 0.20, blue: 0.46))
@@ -3020,8 +3303,8 @@ private struct ProfilePage: View {
                             Image(systemName: "rectangle.split.1x2")
                                 .font(.system(size: 22))
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("Duo 播放器").font(.headline)
-                                Text("正在播放与歌曲队列 · iPhone Duo")
+                                Text(String(localized: "Duo player")).font(.headline)
+                                Text(String(localized: "Now playing and queue · iPhone Duo"))
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.65))
                             }
@@ -3110,9 +3393,9 @@ private struct SettingsModalView: View {
 
                 SettingsContentStack(connector: connector) {
                     MusicConnectionControl(
-                        connectTitle: "连接 Apple Music",
-                        connectedTitle: "Apple Music 已连接",
-                        disconnectTitle: "登出 Apple Music",
+                        connectTitle: String(localized: "Connect Apple Music"),
+                        connectedTitle: String(localized: "Apple Music connected"),
+                        disconnectTitle: String(localized: "Disconnect Apple Music"),
                         subtitle: connector.appleMusicStatusText,
                         systemName: "music.note.list",
                         tint: Color(red: 1.0, green: 0.18, blue: 0.35),
@@ -3306,17 +3589,21 @@ private struct SourceSettingsPanel: View {
             playlistMenu(
                 title: "Apple Music",
                 systemName: "music.note.list",
-                selection: connector.selectedApplePlaylistID,
-                options: connector.applePlaylistOptions
+                selection: connector.playingPlaylistShelfID == MusicPlaylistOption.christmas.id ? MusicPlaylistOption.christmas.id : connector.selectedApplePlaylistID,
+                options: connector.shelfPlaylistOptions
             ) { optionID in
-                connector.selectApplePlaylist(optionID)
+                if optionID == MusicPlaylistOption.christmas.id {
+                    connector.playHomePlaylist(optionID)
+                } else {
+                    connector.selectApplePlaylist(optionID)
+                }
             }
 
             Toggle(isOn: Binding(
                 get: { connector.aiRecommendationsEnabled },
                 set: { connector.setAIRecommendationsEnabled($0) }
             )) {
-                Label("AI 歌曲推荐", systemImage: "sparkles")
+                Label(String(localized: "AI song recommendations"), systemImage: "sparkles")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(.white.opacity(0.86))
             }
@@ -3340,7 +3627,7 @@ private struct SourceSettingsPanel: View {
                 Button {
                     onSelect(option.id)
                 } label: {
-                    Label(option.title, systemImage: option.id == selection ? "checkmark" : "music.note")
+                    Label(option.id == MusicPlaylistOption.christmas.id ? option.displayTitle : option.title, systemImage: option.id == selection ? "checkmark" : "music.note")
                 }
             }
         } label: {
@@ -3357,7 +3644,7 @@ private struct SourceSettingsPanel: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white.opacity(0.68))
 
-                    Text(options.first(where: { $0.id == selection })?.displayTitle ?? "全部歌单")
+                    Text(options.first(where: { $0.id == selection })?.displayTitle ?? String(localized: "All playlists"))
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
@@ -3393,13 +3680,13 @@ private struct PlaylistCuratorPanel: View {
                     .background(.white.opacity(0.08))
                     .clipShape(Circle())
 
-                Text("提炼播放列表")
+                Text(String(localized: "Curate a playlist"))
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(.white)
 
                 Spacer()
 
-                Picker("歌曲数量", selection: $selectedCount) {
+                Picker(String(localized: "Number of songs"), selection: $selectedCount) {
                     ForEach(PlaylistCurator.supportedCounts, id: \.self) { count in
                         Text("\(count)").tag(count)
                     }
@@ -3416,7 +3703,7 @@ private struct PlaylistCuratorPanel: View {
                     isPlaylistPresented = true
                 }
             } label: {
-                Label("开始提炼", systemImage: "sparkles")
+                Label(String(localized: "Start curating"), systemImage: "sparkles")
                     .font(.system(size: 14, weight: .black))
                     .foregroundStyle(.black.opacity(0.88))
                     .frame(maxWidth: .infinity)
@@ -3475,7 +3762,7 @@ private struct CuratedPlaylistSheet: View {
                     } label: {
                         Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("关闭")
+                    .accessibilityLabel(String(localized: "Close"))
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -3484,10 +3771,10 @@ private struct CuratedPlaylistSheet: View {
                         guard connector.playCuratedPlaylist() else { return }
                         dismiss()
                     } label: {
-                        Label("一键播放", systemImage: "play.fill")
+                        Label(String(localized: "Play all"), systemImage: "play.fill")
                             .font(.system(size: 14, weight: .bold))
                     }
-                    .accessibilityLabel("一键播放整个列表")
+                    .accessibilityLabel(String(localized: "Play the entire playlist"))
                 }
             }
             .toolbarBackground(.black.opacity(0.82), for: .navigationBar)
@@ -3503,7 +3790,7 @@ private struct CuratedPlaylistSheet: View {
                 .font(.system(size: 34, weight: .black))
                 .foregroundStyle(.white)
 
-            Text("\(playlist.songs.count) 首 · \(topArtists(in: playlist.songs))")
+            Text(String(localized: "Tracks: \(String(describing: playlist.songs.count)) · \(String(describing: topArtists(in: playlist.songs)))"))
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.52))
                 .lineLimit(2)
@@ -3567,7 +3854,7 @@ private struct CuratedPlaylistSheet: View {
                 connector.playCuratedPlaylist()
                 dismiss()
             } label: {
-                Label("播放", systemImage: "play.fill")
+                Label(String(localized: "Play"), systemImage: "play.fill")
                     .font(.system(size: 15, weight: .black))
                     .foregroundStyle(.black)
                     .frame(maxWidth: .infinity)
@@ -3584,7 +3871,7 @@ private struct CuratedPlaylistSheet: View {
                     if connector.isSavingCuratedPlaylist {
                         ProgressView().tint(.white)
                     } else {
-                        Label("存入音乐", systemImage: "square.and.arrow.down")
+                        Label(String(localized: "Save to Music"), systemImage: "square.and.arrow.down")
                     }
                 }
                 .font(.system(size: 15, weight: .bold))
@@ -3616,11 +3903,11 @@ private struct PrivacySupportPanel: View {
     var body: some View {
         HStack(spacing: 8) {
             Button(action: onShowPrivacyPolicy) {
-                PrivacySupportLabel(title: "隐私政策", systemName: "hand.raised.fill")
+                PrivacySupportLabel(title: String(localized: "Privacy Policy"), systemName: "hand.raised.fill")
             }
 
             Link(destination: supportURL) {
-                PrivacySupportLabel(title: "联系我们", systemName: "envelope.fill")
+                PrivacySupportLabel(title: String(localized: "Contact us"), systemName: "envelope.fill")
             }
         }
         .buttonStyle(.plain)
@@ -3662,41 +3949,41 @@ private struct PrivacyPolicyView: View {
         NavigationStack {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 24) {
-                    Text("生效日期：2026 年 8 月 11 日")
+                    Text(String(localized: "Effective August 11, 2026"))
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.white.opacity(0.50))
 
                     policySection(
-                        title: "我们读取什么",
-                        text: "获得你的明确授权后，FlipMusic 会读取 Apple Music 资料库中的歌曲、歌单、专辑、播放次数和最近播放信息。只有当你主动点击“存入音乐”时，我们才会在 Apple Music 中创建对应歌单。"
+                        title: String(localized: "What we access"),
+                        text: String(localized: "With your permission, FlipMusic reads songs, playlists, albums, play counts and recent listening information from your Apple Music library. We create a playlist in Apple Music only when you choose Save to Music.")
                     )
 
                     policySection(
-                        title: "如何使用",
-                        text: "这些资料用于在 App 内展示音乐、生成个性化排序与播放列表并控制 Apple Music 播放。我们不运营用户账号或后台数据库，不销售你的数据。"
+                        title: String(localized: "How we use your information"),
+                        text: String(localized: "We use this information to display music in the app, personalize ordering and playlists, and control Apple Music playback. We do not operate user accounts or a backend database, or sell your data.")
                     )
 
                     policySection(
-                        title: "网络服务",
-                        text: "为补充专辑封面和音乐信息，App 可能会向 Apple 的 iTunes Search 服务发送歌曲名和歌手名。为提供同步歌词，App 会将当前歌曲的歌曲名、歌手名、专辑名和可用时长发送给第三方歌词服务 LRCLIB（lrclib.net），仅用于匹配歌词。歌词请求不会包含 Apple 账号、Apple Music 媒体库列表、播放次数或最近播放记录。"
+                        title: String(localized: "Network services"),
+                        text: String(localized: "To find artwork and music information, the app may send song and artist names to Apple's iTunes Search service. For synced lyrics, it sends the current song title, artist, album and available duration to LRCLIB (lrclib.net) to match lyrics. These requests do not include your Apple Account, library lists, play counts or listening history.")
                     )
 
                     policySection(
-                        title: "本地存储与删除",
-                        text: "音乐资料和使用偏好主要保存在你的设备上。你可在设置中断开 Apple Music；删除 App 可清除 FlipMusic 在设备上保存的本地设置。"
+                        title: String(localized: "Local storage and deletion"),
+                        text: String(localized: "Your music information and preferences are stored primarily on your device. You can disconnect Apple Music in Settings. Deleting FlipMusic clears its locally stored settings.")
                     )
 
                     policySection(
-                        title: "跟踪与广告",
-                        text: "FlipMusic 不包含广告 SDK，不使用跨 App 跟踪，不会将你的资料用于定向广告。"
+                        title: String(localized: "Tracking and advertising"),
+                        text: String(localized: "FlipMusic has no advertising SDKs, does not track you across apps, and does not use your information for targeted ads.")
                     )
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("联系我们")
+                        Text(String(localized: "Contact us"))
                             .font(.system(size: 18, weight: .bold))
                             .foregroundStyle(.white)
 
-                        Link("打开 FlipMusic 支持页", destination: supportURL)
+                        Link(String(localized: "Open FlipMusic support"), destination: supportURL)
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(Color(red: 0.30, green: 0.85, blue: 0.55))
                     }
@@ -3706,7 +3993,7 @@ private struct PrivacyPolicyView: View {
                 .padding(.bottom, 36)
             }
             .background(Color.black.ignoresSafeArea())
-            .navigationTitle("FlipMusic 隐私政策")
+            .navigationTitle(String(localized: "FlipMusic Privacy Policy"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -3717,7 +4004,7 @@ private struct PrivacyPolicyView: View {
                             .font(.system(size: 20, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.72))
                     }
-                    .accessibilityLabel("关闭")
+                    .accessibilityLabel(String(localized: "Close"))
                 }
             }
             .preferredColorScheme(.dark)
@@ -3758,11 +4045,11 @@ private struct ArtistPlaybackPanel: View {
                         .clipShape(Circle())
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("选择歌手播放")
+                        Text(String(localized: "Play by artist"))
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(.white.opacity(0.68))
 
-                        Text(options.isEmpty ? (isLoading ? "正在整理歌手…" : "暂无可播放歌手") : "\(options.count) 位歌手")
+                        Text(options.isEmpty ? (isLoading ? String(localized: "Organizing artists…") : String(localized: "No artists available to play")) : String(localized: "Artists: \(String(describing: options.count))"))
                             .font(.system(size: 15, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
@@ -3806,14 +4093,14 @@ private struct ArtistPlaybackPanel: View {
         .sheet(isPresented: $showsArtists) {
             NavigationStack {
                 List(options) { option in
-                    Button("\(option.name) · \(option.count) 首") {
+                    Button(String(localized: "\(String(describing: option.name)) · Tracks: \(String(describing: option.count))")) {
                         showsArtists = false
                         onSelectArtist(option.id)
                     }
                 }
-                .navigationTitle("选择歌手播放")
+                .navigationTitle(String(localized: "Play by artist"))
                 .toolbar {
-                    Button("关闭") { showsArtists = false }
+                    Button(String(localized: "Close")) { showsArtists = false }
                 }
             }
         }
@@ -3837,7 +4124,7 @@ private struct ArtistPlaybackChip: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.74)
 
-                    Text("\(option.count) 首")
+                    Text(String(localized: "Tracks: \(String(describing: option.count))"))
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.white.opacity(0.54))
                         .lineLimit(1)
@@ -3881,7 +4168,8 @@ private struct ArtistPlaybackAvatar: View {
 }
 
 private struct MusicPlaylistOption: Identifiable, Hashable {
-    static let allID = "all"
+    nonisolated static let allID = "all"
+    static let christmas = MusicPlaylistOption(id: "builtin.christmas", title: String(localized: "Christmas Playlist"), count: ChristmasPlaylist.tracks.count)
 
     let id: String
     let title: String
@@ -3892,7 +4180,7 @@ private struct MusicPlaylistOption: Identifiable, Hashable {
     }
 
     var displayTitle: String {
-        count > 0 ? "\(title) · \(count) 首" : title
+        count > 0 ? String(localized: "\(String(describing: title)) · Tracks: \(String(describing: count))") : title
     }
 }
 
@@ -3907,7 +4195,7 @@ private enum PlaylistSaveError: LocalizedError {
     case creationFailed
 
     var errorDescription: String? {
-        "Apple Music 没有创建播放列表。"
+        String(localized: "Apple Music didn't create the playlist.")
     }
 }
 
@@ -3999,7 +4287,9 @@ private final class MusicConnectionManager: ObservableObject {
     private var lastPlayerQueueCommitTime: TimeInterval = 0
     private let playbackSessionSalt = Double.random(in: 0..<10_000)
     private let homeFeedSessionSalt = Double.random(in: 0..<10_000)
-    private let playbackQueueLimit = 16
+    private func playbackQueueLimit(for song: DemoSong) -> Int {
+        song.id < 0 && ChristmasPlaylist.storeIDs.contains(song.storeID ?? "") ? ChristmasPlaylist.tracks.count : 16
+    }
     private let playbackQueueCommitCooldown: TimeInterval = 0.18
     private let playbackPrefetchLimit = 8
     private let homeFeedLimit = 220
@@ -4131,12 +4421,12 @@ private final class MusicConnectionManager: ObservableObject {
     func playArtistRadio(artistID: String) -> Bool {
         let queueSongs = artistPlaybackSongs(forArtistID: artistID)
         guard let firstSong = queueSongs.first else {
-            message = "这个歌手暂无可播放歌曲。"
+            message = String(localized: "No playable songs for this artist.")
             return false
         }
 
         queuePlayback(for: firstSong, in: queueSongs, randomizeQueue: false)
-        message = "正在播放 \(firstSong.artist)"
+        message = String(localized: "Playing \(String(describing: firstSong.artist))")
         return true
     }
 
@@ -4147,8 +4437,8 @@ private final class MusicConnectionManager: ObservableObject {
         }
         guard playableLibrarySongs.isEmpty == false else {
             message = isAppleMusicReady
-                ? "资料库里还没有可用于提炼的歌曲。"
-                : "请先连接 Apple Music。"
+                ? String(localized: "Your library has no songs available for curation yet.")
+                : String(localized: "Connect Apple Music first.")
             return false
         }
 
@@ -4170,25 +4460,25 @@ private final class MusicConnectionManager: ObservableObject {
             return CuratedPlaylistDisplaySection(kind: section.kind, songs: songs)
         }
         guard sections.isEmpty == false else {
-            message = "暂时无法从资料库提炼播放列表。"
+            message = String(localized: "Couldn't curate a playlist from your library right now.")
             return false
         }
 
         curatedPlaylist = CuratedPlaylistPresentation(id: UUID(), title: draft.title, sections: sections)
         savedCuratedPlaylistID = nil
         let curatedSongCount = sections.reduce(0) { $0 + $1.songs.count }
-        message = "已提炼 \(curatedSongCount) 首歌曲"
+        message = String(localized: "Tracks curated: \(String(describing: curatedSongCount))")
         return true
     }
 
     @discardableResult
     func playCuratedPlaylist() -> Bool {
         guard let playlist = curatedPlaylist, let firstSong = playlist.songs.first else {
-            message = "请先提炼播放列表。"
+            message = String(localized: "Curate a playlist first.")
             return false
         }
         queuePlayback(for: firstSong, in: playlist.songs, randomizeQueue: false)
-        message = "正在播放「\(playlist.title)」"
+        message = String(localized: "Playing “\(String(describing: playlist.title))”")
         return true
     }
 
@@ -4196,12 +4486,12 @@ private final class MusicConnectionManager: ObservableObject {
         guard isSavingCuratedPlaylist == false,
               let draft = curatedPlaylist else { return }
         guard savedCuratedPlaylistID != draft.id else {
-            message = "「\(draft.title)」已经存入 Apple Music。"
+            message = String(localized: "“\(String(describing: draft.title))” was saved to Apple Music.")
             return
         }
         let mediaItems = draft.songs.compactMap(\.mediaItem)
         guard mediaItems.isEmpty == false else {
-            message = "这张播放列表没有可保存的资料库歌曲。"
+            message = String(localized: "This playlist has no library songs available to save.")
             return
         }
 
@@ -4211,14 +4501,14 @@ private final class MusicConnectionManager: ObservableObject {
             let playlist = try await createAppleMusicPlaylist(
                 id: draft.id,
                 title: draft.title,
-                description: "由 FlipMusic 根据你的 Apple Music 资料库与播放偏好提炼。"
+                description: String(localized: "Curated by FlipMusic using your Apple Music library and listening preferences.")
             )
             try await add(mediaItems: mediaItems, to: playlist)
             savedCuratedPlaylistID = draft.id
-            message = "已存入 Apple Music：\(draft.title)"
+            message = String(localized: "Saved to Apple Music: \(String(describing: draft.title))")
             loadAppleMusicLibrary()
         } catch {
-            message = "保存失败：\(error.localizedDescription)"
+            message = String(localized: "Couldn't save: \(String(describing: error.localizedDescription))")
         }
     }
 
@@ -4292,7 +4582,7 @@ private final class MusicConnectionManager: ObservableObject {
                 }
                 return lhs.value.count > rhs.value.count
             }
-            .first?.key ?? songs.first?.artist ?? "Artist"
+            .first?.key ?? songs.first?.artist ?? String(localized: "Artist")
     }
 
     private func rotatedHomeSongs(_ songs: [DemoSong], salt: Double) -> [DemoSong] {
@@ -4345,7 +4635,11 @@ private final class MusicConnectionManager: ObservableObject {
     }
 
     var applePlaylistOptions: [MusicPlaylistOption] {
-        [.all(title: "全部 Apple Music 歌单", count: applePlaylists.reduce(0) { $0 + $1.count })] + applePlaylists
+        [.all(title: String(localized: "All Apple Music playlists"), count: applePlaylists.reduce(0) { $0 + $1.count })] + applePlaylists
+    }
+
+    var shelfPlaylistOptions: [MusicPlaylistOption] {
+        [MusicPlaylistOption.christmas] + applePlaylistOptions
     }
 
     var isFilteringToSelectedApplePlaylist: Bool {
@@ -4353,7 +4647,7 @@ private final class MusicConnectionManager: ObservableObject {
     }
 
     var appleMusicStatusText: String {
-        appleMusicConnected ? "已连接" : "请求系统授权"
+        appleMusicConnected ? String(localized: "Connected") : String(localized: "Request access")
     }
 
     var isAppleMusicReady: Bool {
@@ -4365,6 +4659,8 @@ private final class MusicConnectionManager: ObservableObject {
     }
 
     func disconnectAppleMusic() {
+        showsChristmasHome = false
+        libraryGeneration += 1
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         appleMusicConnected = false
         playbackSourcePlaylistID = nil
@@ -4378,7 +4674,7 @@ private final class MusicConnectionManager: ObservableObject {
         if aiRecommendationsEnabled {
             refreshRecommendations()
         }
-        message = "已登出 Apple Music"
+        message = String(localized: "Disconnected from Apple Music")
     }
 
     func connectAppleMusic() async {
@@ -4394,16 +4690,16 @@ private final class MusicConnectionManager: ObservableObject {
             loadAppleMusicLibrary()
         case .denied:
             appleMusicConnected = false
-            message = "Apple Music / 媒体资料库授权被拒绝，可以在系统设置里重新开启。"
+            message = String(localized: "Media & Apple Music access was denied. You can enable it in Settings.")
         case .restricted:
             appleMusicConnected = false
-            message = "当前设备限制了媒体资料库授权。"
+            message = String(localized: "Media library access is restricted on this device.")
         case .notDetermined:
             appleMusicConnected = false
-            message = "媒体资料库尚未完成授权。"
+            message = String(localized: "Media library access hasn't been granted yet.")
         @unknown default:
             appleMusicConnected = false
-            message = "媒体资料库授权状态未知。"
+            message = String(localized: "Media library authorization status is unknown.")
         }
     }
 
@@ -4420,7 +4716,18 @@ private final class MusicConnectionManager: ObservableObject {
         scheduleInitialLibraryLoadingTimeout()
         clearLegacySpotifyCredentials()
         if appleMusicConnected, MPMediaLibrary.authorizationStatus() == .authorized {
-            loadAppleMusicLibrary()
+            libraryGeneration += 1
+            let generation = libraryGeneration
+            let selection = selectedApplePlaylistID
+            let palettes = DemoSong.library.map(\.colors)
+            MPMediaLibrary.default().beginGeneratingLibraryChangeNotifications()
+            let snapshot = await Task.detached(priority: .userInitiated) { [self] in
+                readLibrary(selection, palettes: palettes)
+            }.value
+            guard generation == libraryGeneration, appleMusicConnected, selection == selectedApplePlaylistID else { return }
+            applyLibrary(snapshot)
+            scheduleFullHomeFeedRefreshIfNeeded()
+            return
         } else {
             appleMusicConnected = false
             refreshRecommendations()
@@ -4472,12 +4779,20 @@ private final class MusicConnectionManager: ObservableObject {
         }
     }
 
-    func loadAppleMusicLibrary() {
-        MPMediaLibrary.default().beginGeneratingLibraryChangeNotifications()
+    private struct LibrarySnapshot {
+        let playlists: [MusicPlaylistOption]
+        let artwork: [String: MPMediaItemArtwork]
+        let trackPlaylists: [MPMediaEntityPersistentID: [String]]
+        let songs: [DemoSong]
+        let albums: [DemoSong]
+    }
 
+    private var libraryGeneration = 0
+
+    private nonisolated func readLibrary(_ selectedApplePlaylistID: String, palettes: [[Color]]) -> LibrarySnapshot {
         let playlistCollections = appleMusicPlaylistCollections()
-        playlistIDsByTrack.removeAll(keepingCapacity: true)
-        playlistArtwork.removeAll(keepingCapacity: true)
+        var playlistIDsByTrack: [MPMediaEntityPersistentID: [String]] = [:]
+        var playlistArtwork: [String: MPMediaItemArtwork] = [:]
         for collection in playlistCollections {
             let id = playlistID(for: collection)
             guard !id.isEmpty else { continue }
@@ -4486,12 +4801,10 @@ private final class MusicConnectionManager: ObservableObject {
             }
             playlistArtwork[id] = collection.representativeItem?.artwork
         }
-        applePlaylists = appleMusicPlaylists(from: playlistCollections)
-        let items = mediaItemsFromLibrary(playlistCollections: playlistCollections)
+        let applePlaylists = appleMusicPlaylists(from: playlistCollections)
+        let items = mediaItemsFromLibrary(playlistCollections: playlistCollections, selectedApplePlaylistID: selectedApplePlaylistID)
         playlistArtwork[MusicPlaylistOption.allID] = playlistCollections.lazy.compactMap { $0.representativeItem?.artwork }.first ?? items.first?.artwork
-        let palettes = DemoSong.library.map(\.colors)
-        suppressSongCacheRebuild = true
-        librarySongs = items.enumerated().map { index, item in
+        let librarySongs = items.enumerated().map { index, item in
             let shouldLoadArtworkImmediately = index < 16
             let artworkImage = shouldLoadArtworkImmediately
                 ? item.artwork?.image(at: CGSize(width: 220, height: 220))
@@ -4499,8 +4812,8 @@ private final class MusicConnectionManager: ObservableObject {
             let magicColor = artworkImage?.magicAverageColor ?? UIColor(songPalette: palettes[index % palettes.count])
             return DemoSong(
                 id: stableMediaSongID(for: item, fallbackIndex: index),
-                title: item.title ?? "Untitled",
-                artist: item.artist ?? "Unknown Artist",
+                title: item.title ?? String(localized: "Untitled"),
+                artist: item.artist ?? String(localized: "Unknown Artist"),
                 colors: palettes[index % palettes.count],
                 mediaItem: item,
                 storeID: item.safePlaybackStoreID,
@@ -4513,21 +4826,38 @@ private final class MusicConnectionManager: ObservableObject {
             )
         }
         let representativeSongsByAlbumID = librarySongs.reduce(into: [MPMediaEntityPersistentID: DemoSong]()) { result, song in
-            guard let albumID = song.albumPersistentID, result[albumID] == nil else { return }
+            guard let albumID = song.albumPersistentID, case nil = result[albumID] else { return }
             result[albumID] = song
         }
-        libraryAlbumCards = selectedApplePlaylistID == MusicPlaylistOption.allID
+        let libraryAlbumCards = selectedApplePlaylistID == MusicPlaylistOption.allID
             ? makeAlbumCards(
                 from: appleMusicAlbumCollections(),
                 representativeSongsByAlbumID: representativeSongsByAlbumID,
                 palettes: palettes
             )
             : []
+        return LibrarySnapshot(playlists: applePlaylists, artwork: playlistArtwork, trackPlaylists: playlistIDsByTrack,
+                               songs: librarySongs, albums: libraryAlbumCards)
+    }
+
+    func loadAppleMusicLibrary() {
+        libraryGeneration += 1
+        MPMediaLibrary.default().beginGeneratingLibraryChangeNotifications()
+        applyLibrary(readLibrary(selectedApplePlaylistID, palettes: DemoSong.library.map(\.colors)))
+    }
+
+    private func applyLibrary(_ snapshot: LibrarySnapshot) {
+        playlistIDsByTrack = snapshot.trackPlaylists
+        playlistArtwork = snapshot.artwork
+        applePlaylists = snapshot.playlists
+        suppressSongCacheRebuild = true
+        librarySongs = snapshot.songs
+        libraryAlbumCards = snapshot.albums
         suppressSongCacheRebuild = false
         rebuildSongCaches()
         message = librarySongs.isEmpty
-            ? "Apple Music 已授权，但没有读到已加入资料库的歌曲。请先在 Apple Music 里把歌曲添加到资料库，并确认系统设置里允许访问媒体与 Apple Music。"
-            : "已读取 \(librarySongs.count) 首歌曲、\(libraryAlbumCards.count) 张专辑"
+            ? String(localized: "Apple Music is authorized, but no library songs were found. Add songs in Apple Music and check Media & Apple Music access in Settings.")
+            : String(localized: "Library loaded · Songs: \(String(describing: librarySongs.count)) · Albums: \(String(describing: libraryAlbumCards.count))")
         refreshHomeFeed()
         refreshRecommendations()
         syncPlaybackState()
@@ -4541,7 +4871,11 @@ private final class MusicConnectionManager: ObservableObject {
     var playingPlaylistShelfID: String {
         let available = Set(applePlaylists.map(\.id))
         let fallback = available.contains(selectedApplePlaylistID) ? selectedApplePlaylistID : MusicPlaylistOption.allID
-        guard let song = currentSong else { return fallback }
+        guard let song = currentSong else {
+            return applePlaylists.isEmpty && librarySongs.isEmpty ? MusicPlaylistOption.christmas.id : fallback
+        }
+        if playbackSourcePlaylistID == MusicPlaylistOption.christmas.id,
+           ChristmasPlaylist.storeIDs.contains(song.storeID ?? "") { return MusicPlaylistOption.christmas.id }
         let matches = song.mediaPersistentID.flatMap { playlistIDsByTrack[$0] } ?? []
         if let source = playbackSourcePlaylistID,
            source == MusicPlaylistOption.allID || matches.contains(source) { return source }
@@ -4551,7 +4885,14 @@ private final class MusicConnectionManager: ObservableObject {
 
     func playlistArt(for id: String) -> MPMediaItemArtwork? { playlistArtwork[id] }
 
+    @Published var showsChristmasPermissionAlert = false
+
     func playHomePlaylist(_ id: String) {
+        if id == MusicPlaylistOption.christmas.id {
+            Task { showsChristmasPermissionAlert = !(await playChristmasPlaylist()) }
+            return
+        }
+        showsChristmasHome = false
         if selectedApplePlaylistID != id { selectApplePlaylist(id) }
         if let first = librarySongs.first(where: { $0.isPlayable }) {
             playbackSourcePlaylistID = id
@@ -4560,6 +4901,7 @@ private final class MusicConnectionManager: ObservableObject {
     }
 
     func selectApplePlaylist(_ optionID: String) {
+        showsChristmasHome = false
         selectedApplePlaylistID = optionID
         loadAppleMusicLibrary()
     }
@@ -4625,7 +4967,7 @@ private final class MusicConnectionManager: ObservableObject {
         }
     }
 
-    private func mediaItemsFromLibrary(playlistCollections: [MPMediaItemCollection]) -> [MPMediaItem] {
+    nonisolated private func mediaItemsFromLibrary(playlistCollections: [MPMediaItemCollection], selectedApplePlaylistID: String) -> [MPMediaItem] {
         let queryItems: [MPMediaItem]
         if selectedApplePlaylistID == MusicPlaylistOption.allID {
             let libraryItems = MPMediaQuery.songs().items ?? []
@@ -4653,7 +4995,7 @@ private final class MusicConnectionManager: ObservableObject {
         }
     }
 
-    private func makeAlbumCards(
+    nonisolated private func makeAlbumCards(
         from collections: [MPMediaItemCollection],
         representativeSongsByAlbumID: [MPMediaEntityPersistentID: DemoSong],
         palettes: [[Color]]
@@ -4669,7 +5011,7 @@ private final class MusicConnectionManager: ObservableObject {
             let representative = representativeSongsByAlbumID[albumID]
             let albumTitle = albumItem.albumTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let albumTitle, albumTitle.isEmpty == false else { return nil }
-            let artist = albumItem.albumArtist ?? albumItem.artist ?? representative?.artist ?? "Unknown Artist"
+            let artist = albumItem.albumArtist ?? albumItem.artist ?? representative?.artist ?? String(localized: "Unknown Artist")
             let representativeColors = representative?.colors ?? []
             let palette = representativeColors.isEmpty
                 ? palettes[Int(albumID % UInt64(palettes.count))]
@@ -4695,26 +5037,26 @@ private final class MusicConnectionManager: ObservableObject {
         }
     }
 
-    private func appleMusicPlaylists(from collections: [MPMediaItemCollection]) -> [MusicPlaylistOption] {
+    nonisolated private func appleMusicPlaylists(from collections: [MPMediaItemCollection]) -> [MusicPlaylistOption] {
         collections.compactMap { collection in
             let id = playlistID(for: collection)
             guard id.isEmpty == false else { return nil }
             let name = (collection as? MPMediaPlaylist)?.name
                 ?? collection.value(forProperty: MPMediaPlaylistPropertyName) as? String
-                ?? "Apple Music 歌单"
+                ?? String(localized: "Apple Music playlists")
             return MusicPlaylistOption(id: id, title: name, count: collection.items.count)
         }
     }
 
-    private func appleMusicPlaylistCollections() -> [MPMediaItemCollection] {
+    nonisolated private func appleMusicPlaylistCollections() -> [MPMediaItemCollection] {
         MPMediaQuery.playlists().collections ?? []
     }
 
-    private func appleMusicAlbumCollections() -> [MPMediaItemCollection] {
+    nonisolated private func appleMusicAlbumCollections() -> [MPMediaItemCollection] {
         MPMediaQuery.albums().collections ?? []
     }
 
-    private func playlistID(for collection: MPMediaItemCollection) -> String {
+    nonisolated private func playlistID(for collection: MPMediaItemCollection) -> String {
         if let playlist = collection as? MPMediaPlaylist {
             return "\(playlist.persistentID)"
         }
@@ -4750,12 +5092,29 @@ private final class MusicConnectionManager: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func extractLyrics(from item: MPMediaItem) -> String? {
+    nonisolated private static func extractLyrics(from item: MPMediaItem) -> String? {
         if let lyrics = item.value(forProperty: MPMediaItemPropertyLyrics) as? String {
             let trimmed = lyrics.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
         return nil
+    }
+
+    @AppStorage("showsChristmasPlaylistOnHome") private(set) var showsChristmasHome = false
+
+    static let christmasHomeSongs = ChristmasPlaylist.tracks.map { track in
+        DemoSong(id: -track.id, title: track.title, artist: track.artist,
+                 colors: [.red, .green], storeID: String(track.id),
+                 artworkURL: track.artwork, source: .recommendation)
+    }
+
+    func playChristmasPlaylist() async -> Bool {
+        guard await requestMediaLibraryAuthorization() == .authorized else { return false }
+        showsChristmasHome = true
+        let songs = Self.christmasHomeSongs
+        playbackSourcePlaylistID = MusicPlaylistOption.christmas.id
+        queuePlayback(for: songs[0], in: songs, randomizeQueue: false)
+        return true
     }
 
     func play(_ song: DemoSong, in queueSongs: [DemoSong]? = nil) async {
@@ -4856,16 +5215,16 @@ private final class MusicConnectionManager: ObservableObject {
                     (lhs.mediaItem?.albumTrackNumber ?? 0) < (rhs.mediaItem?.albumTrackNumber ?? 0)
                 }
             guard let firstSong = albumSongs.first else {
-                message = "这张专辑暂时没有可播放歌曲。"
+                message = String(localized: "No playable songs on this album.")
                 return
             }
             queuePlayback(for: firstSong, in: albumSongs, randomizeQueue: false)
-            message = "正在播放专辑：\(song.title)"
+            message = String(localized: "Playing album: \(String(describing: song.title))")
             return
         }
 
         guard song.isPlayable else {
-            message = "这首是 AI 推荐，暂时没有可播放资源。"
+            message = String(localized: "This AI recommendation is currently unavailable to play.")
             return
         }
         beginPlaybackLoading()
@@ -4940,7 +5299,7 @@ private final class MusicConnectionManager: ObservableObject {
 
     func togglePlayback(for song: DemoSong, in queueSongs: [DemoSong]? = nil) async {
         guard song.isPlayable else {
-            message = "这首是 AI 推荐，暂时没有可播放资源。"
+            message = String(localized: "This AI recommendation is currently unavailable to play.")
             return
         }
         if previewSongID == song.id, let previewAudioPlayer {
@@ -4954,7 +5313,7 @@ private final class MusicConnectionManager: ObservableObject {
                 currentSong = song
                 isPlaying = false
                 endPlaybackLoading()
-                message = "已暂停：\(song.title)"
+                message = String(localized: "Paused: \(String(describing: song.title))")
             } else {
                 playbackCoreState.resume(songID: song.id)
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
@@ -4965,7 +5324,7 @@ private final class MusicConnectionManager: ObservableObject {
                 currentSong = song
                 isPlaying = true
                 endPlaybackLoading()
-                message = "正在播放预览：\(song.title)"
+                message = String(localized: "Playing preview: \(String(describing: song.title))")
             }
             return
         }
@@ -4980,7 +5339,7 @@ private final class MusicConnectionManager: ObservableObject {
             currentSong = song
             isPlaying = false
             endPlaybackLoading()
-            message = "已暂停：\(song.title)"
+            message = String(localized: "Paused: \(String(describing: song.title))")
         } else if isPlayerCurrentlyOn(song, player: player) {
             playbackCoreState.resume(songID: song.id)
             player.play()
@@ -4989,7 +5348,7 @@ private final class MusicConnectionManager: ObservableObject {
             currentSong = song
             isPlaying = true
             endPlaybackLoading()
-            message = "正在播放：\(song.title)"
+            message = String(localized: "Playing: \(String(describing: song.title))")
         } else {
             queuePlayback(for: song, in: queueSongs)
         }
@@ -5252,8 +5611,8 @@ private final class MusicConnectionManager: ObservableObject {
         let magicColor = artworkImage?.magicAverageColor ?? UIColor(songPalette: palette)
         return DemoSong(
             id: stableMediaSongID(for: item),
-            title: item.title ?? "Untitled",
-            artist: item.artist ?? "Unknown Artist",
+            title: item.title ?? String(localized: "Untitled"),
+            artist: item.artist ?? String(localized: "Unknown Artist"),
             colors: palette,
             mediaItem: item,
             storeID: item.safePlaybackStoreID,
@@ -5268,7 +5627,7 @@ private final class MusicConnectionManager: ObservableObject {
 
     // Playlist queries return the same media items in different orders. Their persistent ID,
     // unlike a list index, is safe to use for view and artwork-cache identity.
-    private func stableMediaSongID(for item: MPMediaItem, fallbackIndex: Int = 0) -> Int {
+    nonisolated private func stableMediaSongID(for item: MPMediaItem, fallbackIndex: Int = 0) -> Int {
         let persistentID = item.persistentID
         guard persistentID != 0 else { return 10_000 + fallbackIndex }
         return Int(persistentID & 0x3FFF_FFFF_FFFF_FFFF)
@@ -5329,7 +5688,7 @@ private final class MusicConnectionManager: ObservableObject {
             isPlaying = false
             playingSongID = nil
             pendingPlaybackStart = nil
-            message = "这首歌暂时没有可播放预览。"
+            message = String(localized: "No preview available for this song.")
             return
         }
 
@@ -5344,7 +5703,7 @@ private final class MusicConnectionManager: ObservableObject {
                     }
                     self.endPlaybackLoading(requestID: requestID)
                     self.pendingPlaybackStart = nil
-                    self.message = "加载这首歌有点慢：\(error.localizedDescription)"
+                    self.message = String(localized: "This song is taking a while to load: \(String(describing: error.localizedDescription))")
                     return
                 }
                 guard var pending = self.pendingPlaybackStart,
@@ -5395,7 +5754,7 @@ private final class MusicConnectionManager: ObservableObject {
             requestID: pending.requestID
         )
         endPlaybackLoading(requestID: pending.requestID)
-        message = "正在播放：\(pending.song.title)"
+        message = String(localized: "Playing: \(String(describing: pending.song.title))")
         verifyPlaybackStartedAtBeginning(on: player, pending: pending)
         return true
     }
@@ -5428,7 +5787,7 @@ private final class MusicConnectionManager: ObservableObject {
             self.endPlaybackLoading(requestID: requestID)
             self.isPlaying = false
             self.playingSongID = nil
-            self.message = "Apple Music 暂时无法加载这张专辑，请换一张重试。"
+            self.message = String(localized: "Apple Music couldn't load this album. Try another album.")
             self.playbackPreparationWatchdogTask = nil
         }
     }
@@ -5478,7 +5837,7 @@ private final class MusicConnectionManager: ObservableObject {
                 self.endPlaybackLoading(requestID: requestID)
                 self.isPlaying = false
                 self.playingSongID = nil
-                self.message = "这首歌暂时没有可播放预览。"
+                self.message = String(localized: "No preview available for this song.")
             }
         }
     }
@@ -5516,7 +5875,7 @@ private final class MusicConnectionManager: ObservableObject {
         shouldAutoAdvancePlayback = true
         activePlaybackQueue = compactPlaybackQueueSnapshot(startingWith: song, in: queueSongs, randomizeTail: false)
         endPlaybackLoading(requestID: requestID)
-        message = "正在播放预览：\(song.title)"
+        message = String(localized: "Playing preview: \(String(describing: song.title))")
 
         previewEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
@@ -5589,7 +5948,7 @@ private final class MusicConnectionManager: ObservableObject {
             snapshot.removeAll { $0.id == song.id }
             snapshot.insert(song, at: 0)
         }
-        return Array(snapshot.prefix(playbackQueueLimit))
+        return Array(snapshot.prefix(playbackQueueLimit(for: song)))
     }
 
     private func prepareContinuousQueue(
@@ -5639,12 +5998,12 @@ private final class MusicConnectionManager: ObservableObject {
 
         var orderedSongs = uniquePlayableSongs(from: queueSongs)
         if orderedSongs.first.map({ isSameSong($0, song) }) == true {
-            return Array(orderedSongs.prefix(playbackQueueLimit))
+            return Array(orderedSongs.prefix(playbackQueueLimit(for: song)))
         }
 
         orderedSongs.removeAll { isSameSong($0, song) }
         orderedSongs.insert(song, at: 0)
-        return Array(orderedSongs.prefix(playbackQueueLimit))
+        return Array(orderedSongs.prefix(playbackQueueLimit(for: song)))
     }
 
     private func playbackQueueSongs(
@@ -5670,7 +6029,7 @@ private final class MusicConnectionManager: ObservableObject {
         let uniqueSongs = uniquePlayableSongs(from: candidateSource)
         guard let selectedIndex = uniqueSongs.firstIndex(where: { $0.id == song.id }) else {
             let songs = randomizeTail ? timeRecommendedPlaybackTail(from: uniqueSongs) : uniqueSongs
-            return Array(songs.prefix(playbackQueueLimit))
+            return Array(songs.prefix(playbackQueueLimit(for: song)))
         }
 
         if randomizeTail {
@@ -5678,11 +6037,11 @@ private final class MusicConnectionManager: ObservableObject {
             let tail = timeRecommendedPlaybackTail(from: uniqueSongs.enumerated()
                 .filter { $0.offset != selectedIndex }
                 .map(\.element))
-            return Array(([selectedSong] + tail).prefix(playbackQueueLimit))
+            return Array(([selectedSong] + tail).prefix(playbackQueueLimit(for: song)))
         }
 
         let rotatedSongs = Array(uniqueSongs[selectedIndex...]) + Array(uniqueSongs[..<selectedIndex])
-        return Array(rotatedSongs.prefix(playbackQueueLimit))
+        return Array(rotatedSongs.prefix(playbackQueueLimit(for: song)))
     }
 
     private func timeRecommendedPlaybackTail(from songs: [DemoSong]) -> [DemoSong] {
@@ -6254,7 +6613,7 @@ private final class MusicConnectionManager: ObservableObject {
             recommendedSongs = recommendations
             refreshHomeFeed()
             if recommendations.isEmpty == false {
-                message = "AI 已根据\(HomeTimeMood.current.recommendationLabel)和 \(seedSongs.count) 首歌推荐 \(recommendations.count) 首"
+                message = String(localized: "AI recommended \(String(describing: recommendations.count)) tracks for the \(String(describing: HomeTimeMood.current.recommendationLabel)) based on \(String(describing: seedSongs.count)) songs")
             }
         }
     }
@@ -6513,7 +6872,7 @@ private final class MusicConnectionManager: ObservableObject {
             Dictionary(grouping: songs, by: \.artist)
                 .sorted { $0.value.count > $1.value.count }
                 .map(\.key)
-                .filter { $0 != "Unknown Artist" && $0.isEmpty == false }
+                .filter { $0 != "Unknown Artist" && $0 != String(localized: "Unknown Artist") && $0.isEmpty == false }
                 .prefix(limit)
         )
     }
@@ -7173,7 +7532,7 @@ private struct BottomNavigationBar: View {
     let onMoodSeek: (CGFloat) -> Void
 
     private var pillWidth: CGFloat {
-        let title = isPlaybackLoading ? "歌曲加载中" : nowPlaying.title
+        let title = isPlaybackLoading ? String(localized: "Loading song") : nowPlaying.title
         let subtitle = isPlaybackLoading ? "" : nowPlaying.artist
         let titleWidth = measuredTextWidth(title, size: 14, weight: .bold)
         let subtitleWidth = measuredTextWidth(subtitle, size: 12, weight: .medium)
@@ -7536,7 +7895,7 @@ private struct FlexPlayerView: View {
                         .background(.ultraThinMaterial, in: Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("设置")
+                .accessibilityLabel(String(localized: "Settings"))
                 .accessibilityIdentifier("duo-settings")
                 .position(x: proxy.size.width - 50, y: insets.trailing > 44 ? 164 : 56)
             }
@@ -7664,14 +8023,14 @@ private struct ClassicDuoPlayerView: View {
         }
         .buttonStyle(.plain).id(song.id)
         .accessibilityLabel("\(song.title)，\(song.artist)")
-        .accessibilityValue(song.id == nowPlaying.id ? (isPlaying ? "正在播放" : "已暂停") : "待播放")
+        .accessibilityValue(song.id == nowPlaying.id ? (isPlaying ? String(localized: "Now playing") : String(localized: "Paused")) : String(localized: "Up next"))
         .accessibilityIdentifier("flex-song-\(song.id)")
     }
 
     private func queue(size: CGSize, isBook: Bool, bottomInset: CGFloat, headerTrailingInset: CGFloat) -> some View {
         ZStack(alignment: .bottom) {
             if songs.isEmpty {
-                ContentUnavailableView("暂无播放队列", systemImage: "music.note.list")
+                ContentUnavailableView(String(localized: "Your queue is empty"), systemImage: "music.note.list")
                     .foregroundStyle(.white)
             } else {
                 Group {
@@ -7811,6 +8170,49 @@ private struct ClassicDuoFlowingQueue<Tile: View>: View {
     }
 }
 
+private final class PlayerSwipeShade: ObservableObject {
+    @Published var progress: CGFloat = 0
+}
+
+private struct HomeBackdropScale: ViewModifier {
+    static let minimumPlayerScale: CGFloat = 0.90
+    @ObservedObject var shade: PlayerSwipeShade
+    let expanded: Bool
+    let showingSettings: Bool
+
+    func body(content: Content) -> some View {
+        let depth: CGFloat = expanded ? 1 - shade.progress : 0
+        content.scaleEffect(showingSettings ? 0.985 : 1 - (1 - Self.minimumPlayerScale) * depth)
+    }
+}
+
+private struct PlayerCardScrim: View {
+    @ObservedObject var shade: PlayerSwipeShade
+    let expanded: Bool
+
+    var body: some View {
+        Color.black.opacity(expanded ? 0.80 * (1 - shade.progress) : 0)
+    }
+}
+
+private struct SnowControlFrames: PreferenceKey {
+    static let defaultValue: [SnowObstacle: CGRect] = [:]
+    static func reduce(value: inout [SnowObstacle: CGRect], nextValue: () -> [SnowObstacle: CGRect]) {
+        value.merge(nextValue()) { _, latest in latest }
+    }
+}
+
+private extension View {
+    func snowObstacle(_ kind: SnowObstacle) -> some View {
+        background {
+            GeometryReader { geometry in
+                Color.clear.preference(key: SnowControlFrames.self,
+                                       value: [kind: geometry.frame(in: .named("playback-snow-card"))])
+            }
+        }
+    }
+}
+
 private struct FluidPlayerOverlay: View {
     private enum SwipeAxis {
         case horizontal
@@ -7825,7 +8227,11 @@ private struct FluidPlayerOverlay: View {
     var showsBackdrop: Bool = true
     var usesCardChrome: Bool = true
     var usesExternalPresentation: Bool = false
+    var snowGlobe: PlaybackSnowGlobe? = nil
     let onClose: () -> Void
+    var dismissTravel: CGFloat = 1200
+    var onSwipeProgress: (CGFloat) -> Void = { _ in }
+    var onSwipeDismissBegan: () -> Void = {}
     let onSwipeDismiss: () -> Void
     let onTogglePlayback: () -> Void
     let onSongChange: (DemoSong) -> Void
@@ -7837,6 +8243,8 @@ private struct FluidPlayerOverlay: View {
         !accessibilityReduceMotion && showsBackdrop && (!economyMode || (usesCardChrome && !isLandscape))
     }
     @Environment(\.scenePhase) private var scenePhase
+    @State private var lyricSnowSurface: LyricSnowSurface?
+    @State private var snowControls: [SnowObstacle: CGRect] = [:]
     @State private var currentIndex = 0
     @State private var targetIndex: Int?
     @State private var transitionProgress: CGFloat = 0
@@ -7851,6 +8259,8 @@ private struct FluidPlayerOverlay: View {
     @State private var spatialMotion = SpatialArtworkMotionObserver()
     @State private var isShareComposerPresented = false
 
+    @State private var showsSnowOptions = false
+    @AppStorage("playbackSnowStyle") private var snowStyle = PlaybackSnowStyle.globe
     private var transitionDuration: Double { reduceMotion ? 0.22 : (usesCardChrome ? 0.34 : 0.56) }
     private var visualsActive: Bool {
         scenePhase == .active && isContentVisible && !isShareComposerPresented
@@ -7870,6 +8280,7 @@ private struct FluidPlayerOverlay: View {
                         if usesCardChrome && !isLandscape {
                             FluidPlayerBackdrop(song: targetSong ?? currentSong, isLandscape: false,
                                                 motionChannel: spatialMotion.detailChannel, usesCardBackdrop: true)
+                                .environment(\.playerVisualsActive, visualsActive)
                         } else {
                         ForEach(backdropSongs) { song in
                             let incoming = song.id != currentSong.id
@@ -7888,14 +8299,14 @@ private struct FluidPlayerOverlay: View {
                         }
                     }
                     .compositingGroup()
-                .modifier(CardBeatRipples(song: currentSong, active: usesCardChrome && !isLandscape && visualsActive && isPlaying && !accessibilityReduceMotion, economy: economyMode))
+                .modifier(CardBeatRipples(song: currentSong, active: usesCardChrome && !isLandscape && visualsActive && isPlaying && !accessibilityReduceMotion, economy: economyMode, snow: usesCardChrome && !isLandscape ? snowGlobe : nil, snowStyle: snowStyle, animateSnow: playbackVisualsActive && !accessibilityReduceMotion, motion: spatialMotion, obstacles: snowControls, lyricSurface: lyricSnowSurface))
                 }
 
                 ForEach(backdropSongs) { song in
                     let incoming = song.id != currentSong.id
                     FluidPlayerPage(
                         song: song,
-                        isPlaying: !incoming && isPlaying && playbackVisualsActive && !economyMode,
+                        isPlaying: !incoming && isPlaying && playbackVisualsActive,
                         isLandscape: isLandscape,
                         showsBackdrop: showsBackdrop,
                         motionChannel: spatialMotion.detailChannel
@@ -7913,6 +8324,7 @@ private struct FluidPlayerOverlay: View {
                     RoundedPlayTriangle(cornerRadius: 8)
                         .fill(.white.opacity(0.60))
                         .frame(width: 58, height: 68)
+                        .snowObstacle(.play)
                         .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
                         .allowsHitTesting(false)
                         .zIndex(3)
@@ -7944,28 +8356,43 @@ private struct FluidPlayerOverlay: View {
                                 .foregroundStyle(palette.primaryText)
                                 .frame(width: 44, height: 44)
                                 .background(.black.opacity(0.30), in: Circle())
+                                .snowObstacle(.close)
                         }
                         .frame(width: 64, height: 64)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("关闭播放器")
+                    .accessibilityLabel(String(localized: "Close player"))
                     .position(x: 34, y: topInset + 28)
                     .zIndex(50)
 
-                    Button {
-                        isShareComposerPresented = true
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(palette.primaryText)
-                            .frame(width: 44, height: 44)
-                            .background(.black.opacity(0.30), in: Circle())
+                    Group {
+                        if snowGlobe != nil {
+                            Button {
+                                showsSnowOptions = true
+                            } label: {
+                                cardToolIcon("snowflake", tint: palette.primaryText)
+                            }
+                            .accessibilityLabel(String(localized: "Snow effects"))
+                            .accessibilityValue(snowStyle == .globe ? String(localized: "Snow Globe") : String(localized: "Snowfall"))
+                            .popover(isPresented: $showsSnowOptions, arrowEdge: .top) {
+                                VStack(spacing: 0) {
+                                    snowOption(.globe, icon: "🔮", name: String(localized: "Snow Globe"))
+                                    Divider()
+                                    snowOption(.falling, icon: "🌨️", name: String(localized: "Snowfall"))
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(width: 172)
+                                .presentationCompactAdaptation(.popover)
+                            }
+                        } else {
+                            Button { isShareComposerPresented = true } label: {
+                                cardToolIcon("square.and.arrow.up", tint: palette.primaryText)
+                            }
+                            .accessibilityLabel(String(localized: "Share the current song"))
+                        }
                     }
-                    .frame(width: 64, height: 64)
-                    .contentShape(Rectangle())
                     .buttonStyle(.plain)
-                    .accessibilityLabel("分享正在播放的歌曲")
                     .position(x: proxy.size.width - 34, y: topInset + 28)
                     .zIndex(50)
                 }
@@ -7974,12 +8401,23 @@ private struct FluidPlayerOverlay: View {
             .background(.clear)
             .contentShape(Rectangle())
         }
+        .environment(\.collectLyricSnow, snowGlobe != nil && snowStyle == .falling && !isLandscape)
+        .onPreferenceChange(LyricSnowPreference.self) { lyricSnowSurface = $0 }
+        .coordinateSpace(name: "playback-snow-card")
+        .onPreferenceChange(SnowControlFrames.self) { frames in
+            if snowGlobe != nil && frames != snowControls { snowControls = frames }
+        }
         .clipShape(RoundedRectangle(cornerRadius: isLandscape || !showsBackdrop || !usesCardChrome ? 0 : 24, style: .continuous))
         .overlay {
             if !isLandscape && showsBackdrop && usesCardChrome {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
                     .strokeBorder(.white.opacity(0.26), lineWidth: 0.8)
                     .allowsHitTesting(false)
+            }
+        }
+        .background {
+            if usesCardChrome && !isLandscape && snowStyle == .globe {
+                GlobeHapticSurface(observer: spatialMotion).allowsHitTesting(false)
             }
         }
         .modifier(PlayerCardTilt(channel: spatialMotion.detailChannel, enabled: usesCardChrome && showsBackdrop && !isLandscape && allowsSpatialMotion))
@@ -7990,8 +8428,10 @@ private struct FluidPlayerOverlay: View {
         .animation(usesExternalPresentation ? nil : .easeOut(duration: 0.18), value: isContentVisible)
         .onAppear {
             spatialMotion.updateThermalState(ProcessInfo.processInfo.thermalState)
-            syncCurrentIndex()
-            preloadNearbyArtwork()
+            if isContentVisible {
+                syncCurrentIndex()
+                preloadNearbyArtwork()
+            }
             updateSpatialMotionActivity()
         }
         .onChange(of: nowPlaying.id) { _, _ in
@@ -8005,6 +8445,7 @@ private struct FluidPlayerOverlay: View {
             isSwipeInteracting = false
             spatialMotion.stop()
         }
+        .onChange(of: snowStyle) { _, _ in updateSpatialMotionActivity() }
         .onChange(of: allowsSpatialMotion) { _, allowed in
             if allowed { updateSpatialMotionActivity() }
             else { spatialMotion.stop() }
@@ -8015,7 +8456,11 @@ private struct FluidPlayerOverlay: View {
         .onChange(of: isShareComposerPresented) { _, _ in
             updateSpatialMotionActivity()
         }
-        .onChange(of: isContentVisible) { _, _ in
+        .onChange(of: isContentVisible) { _, visible in
+            if visible {
+                syncCurrentIndex()
+                preloadNearbyArtwork()
+            }
             updateSpatialMotionActivity()
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
@@ -8031,9 +8476,42 @@ private struct FluidPlayerOverlay: View {
         targetIndex != nil
     }
 
+    private func snowOption(_ style: PlaybackSnowStyle, icon: String, name: String) -> some View {
+        Button {
+            snowStyle = style
+            showsSnowOptions = false
+        } label: {
+            HStack(spacing: 10) {
+                Text(icon)
+                Text(name)
+                Spacer()
+                if snowStyle == style {
+                    Image(systemName: "checkmark").font(.subheadline.bold())
+                }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(name)
+        .accessibilityAddTraits(snowStyle == style ? .isSelected : [])
+    }
+
+    private func cardToolIcon(_ symbol: String, tint: Color) -> some View {
+        Image(systemName: symbol)
+            .font(.headline.weight(.bold))
+            .foregroundStyle(tint)
+            .frame(width: 44, height: 44)
+            .background(.black.opacity(0.30), in: Circle())
+            .snowObstacle(.share)
+            .frame(width: 64, height: 64)
+            .contentShape(Rectangle())
+    }
+
     private func updateSpatialMotionActivity() {
         if playbackVisualsActive && allowsSpatialMotion {
-            spatialMotion.start(recenterWhenStill: usesCardChrome && !isLandscape)
+            spatialMotion.start(recenterWhenStill: usesCardChrome && !isLandscape,
+                                globeHaptics: usesCardChrome && !isLandscape && snowGlobe != nil && snowStyle == .globe)
         } else {
             spatialMotion.pause()
         }
@@ -8109,7 +8587,8 @@ private struct FluidPlayerOverlay: View {
                     var transaction = Transaction()
                     transaction.animation = nil
                     withTransaction(transaction) {
-                        verticalDragOffset = max(min(vertical, 420), -420)
+                        verticalDragOffset = max(-dismissTravel, min(vertical, dismissTravel))
+                        onSwipeProgress(min(1, abs(verticalDragOffset) / dismissTravel))
                     }
                     return
                 }
@@ -8144,6 +8623,7 @@ private struct FluidPlayerOverlay: View {
         guard shouldDismiss else {
             withAnimation(.smooth(duration: 0.24, extraBounce: 0.08)) {
                 verticalDragOffset = 0
+                onSwipeProgress(0)
             }
             resumeSwipeMotionIfNeeded()
             return
@@ -8151,10 +8631,15 @@ private struct FluidPlayerOverlay: View {
 
         isSwipeDismissing = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation(.easeOut(duration: 0.24)) {
-            verticalDragOffset = direction * 1_200
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+        let destination = direction * dismissTravel
+        let remaining = max(1, abs(destination - verticalDragOffset))
+        let speed = min(12, max(0, value.velocity.height * direction / remaining))
+        let exit = Animation.interpolatingSpring(mass: 1, stiffness: 215, damping: 30, initialVelocity: speed)
+        withAnimation(exit, completionCriteria: .logicallyComplete) {
+            onSwipeDismissBegan()
+            onSwipeProgress(1)
+            verticalDragOffset = destination
+        } completion: {
             onSwipeDismiss()
         }
     }
@@ -8352,6 +8837,12 @@ private struct CardBeatRipples: ViewModifier {
     let song: DemoSong
     let active: Bool
     let economy: Bool
+    let snow: PlaybackSnowGlobe?
+    let snowStyle: PlaybackSnowStyle
+    let animateSnow: Bool
+    let motion: SpatialArtworkMotionObserver
+    let obstacles: [SnowObstacle: CGRect]
+    let lyricSurface: LyricSnowSurface?
     @State private var bpm = 0
     @State private var position = 0.0
     @State private var sampledAt = Date()
@@ -8361,12 +8852,28 @@ private struct CardBeatRipples: ViewModifier {
         let timing = CardWaveTiming(position: position, sampledAt: sampledAt,
                                     bpm: Float(bpm > 0 ? bpm : 72), interval: economy ? 1.0 / 15 : 1.0 / 30)
         return content.environment(\.cardWaveTiming, active ? timing : nil).overlay {
-            if active {
-                TimelineView(.animation(minimumInterval: economy ? 1.0 / 15 : 1.0 / 30)) { frame in
-                    let packets = timing.packets(at: frame.date)
+            if active || snow != nil {
+                TimelineView(.animation(minimumInterval: timing.interval, paused: !active && !animateSnow)) { frame in
+                    let packets = active ? timing.packets(at: frame.date) : []
                     GeometryReader { proxy in
-                        Rectangle().fill(ShaderLibrary.cardWaterWave(
-                            .float2(proxy.size), .floatArray(packets), .color(albumTint)))
+                        ZStack {
+                            if active {
+                                Rectangle().fill(ShaderLibrary.cardWaterWave(
+                                    .float2(proxy.size), .floatArray(packets), .color(albumTint)))
+                            }
+                            if let snow {
+                                Canvas { context, size in
+                                    let time = frame.date.timeIntervalSinceReferenceDate
+                                    switch snowStyle {
+                                    case .globe:
+                                        snow.draw(in: context, size: size, time: time, packets: packets,
+                                                  shake: motion.snowAcceleration, rotation: motion.snowRotation, animate: animateSnow, obstacles: obstacles)
+                                    case .falling:
+                                        snow.drawSnowfall(in: context, size: size, time: time, animate: animateSnow, surface: lyricSurface, shake: motion.snowAcceleration)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 .allowsHitTesting(false)
@@ -8420,6 +8927,8 @@ private struct SpatialCardCover: View {
     @Environment(\.cardWaveTiming) private var waveTiming
     @State private var depth: UIImage?
 
+    @Environment(\.playerVisualsActive) private var visualsActive
+    @State private var displayedKey: String?
     @State private var displayed: UIImage?
     private static let covers: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -8495,7 +9004,11 @@ private struct SpatialCardCover: View {
                 guard !Task.isCancelled, let image else { return }
                 if displayed !== image { depth = nil }
                 displayed = image
+                displayedKey = key
                 Self.covers.setObject(image, forKey: artworkKey)
+            }
+            .task(id: visualsActive && displayedKey == key ? key : nil) {
+                guard visualsActive, displayedKey == key, let image = displayed else { return }
                 if let cached = Self.maps.object(forKey: key as NSString) {
                     depth = cached
                     return
@@ -8870,7 +9383,8 @@ private final class ArtistArtworkCache: ObservableObject {
     private func primaryArtistName(from rawName: String) -> String? {
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.isEmpty == false,
-              trimmed.caseInsensitiveCompare("Unknown Artist") != .orderedSame else { return nil }
+              trimmed.caseInsensitiveCompare("Unknown Artist") != .orderedSame,
+              trimmed != String(localized: "Unknown Artist") else { return nil }
 
         let markers = [" feat.", " featuring ", " ft.", " with ", " & ", ",", " x "]
         let boundary = markers.compactMap { marker in
@@ -9071,11 +9585,53 @@ private final class SpatialMotionChannel: ObservableObject {
     @Published var parallax: CGSize = .zero
 }
 
+struct PlayerCardStillness {
+    private var anchor: SIMD3<Double>?
+    private var stableSince: TimeInterval = 0
+    private var isCentered = false
+
+    mutating func shouldRecenter(gravity: SIMD3<Double>, at time: TimeInterval) -> Bool {
+        guard let anchor else {
+            self.anchor = gravity
+            stableSince = time
+            return false
+        }
+
+        // Compare against a fixed pose so a slow, deliberate tilt still accumulates.
+        let delta = gravity - anchor
+        let tolerance = isCentered ? 0.065 : 0.05
+        if delta.x * delta.x + delta.y * delta.y + delta.z * delta.z > tolerance * tolerance {
+            self.anchor = gravity
+            stableSince = time
+            isCentered = false
+        } else if time - stableSince >= 0.35 {
+            isCentered = true
+        }
+        return isCentered
+    }
+}
+
+private struct GlobeHapticSurface: UIViewRepresentable {
+    let observer: SpatialArtworkMotionObserver
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        observer.attachHaptics(to: view)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) { observer.attachHaptics(to: view) }
+}
+
 @MainActor
 private final class SpatialArtworkMotionObserver {
+    private(set) var snowRotation = SIMD3<Double>.zero
+    private(set) var snowAcceleration = SIMD2<Double>.zero
     let detailChannel = SpatialMotionChannel()
 
     private let manager = CMMotionManager()
+    private var recentersCard = false
     private var baseline: CMAcceleration?
     private var smoothed = CGSize.zero
     private var lastDetailPublished = CGSize.zero
@@ -9107,7 +9663,55 @@ private final class SpatialArtworkMotionObserver {
         }
     }
 
-    func start(recenterWhenStill: Bool) {
+    private lazy var fallbackImpact = UIImpactFeedbackGenerator(style: .medium)
+    private weak var snowSurface: UIView?
+    private var snowImpact: UIImpactFeedbackGenerator?
+    private var neutralAttitude: CMAttitude?
+    private var pulseAttitude: CMQuaternion?
+
+    func attachHaptics(to view: UIView) {
+        guard snowSurface !== view else { return }
+        snowSurface = view
+        if #available(iOS 17.5, *) {
+            snowImpact = UIImpactFeedbackGenerator(style: .medium, view: view)
+        } else {
+            snowImpact = UIImpactFeedbackGenerator(style: .soft)
+        }
+    }
+
+    private func updateSnowImpact(_ motion: CMDeviceMotion) {
+        let q = motion.attitude.quaternion
+        guard let previous = pulseAttitude, let neutral = neutralAttitude else {
+            pulseAttitude = q
+            neutralAttitude = motion.attitude.copy() as? CMAttitude
+            return
+        }
+        // The absolute quaternion dot product gives the shortest rotation in either direction.
+        let dot = abs(q.x * previous.x + q.y * previous.y + q.z * previous.z + q.w * previous.w)
+        guard dot < cos(2.5 * Double.pi / 180), motion.timestamp - lastSnowImpact >= 0.14,
+              let relative = motion.attitude.copy() as? CMAttitude else { return }
+        relative.multiply(byInverseOf: neutral)
+        pulseAttitude = q
+        lastSnowImpact = motion.timestamp
+        let intensity = 0.60 + 0.30 * min(1, 2 * acos(min(1, dot)) / 0.50)
+        if #available(iOS 17.5, *), let surface = snowSurface, surface.window != nil,
+           !surface.bounds.isEmpty, let snowImpact {
+            let point = CGPoint(x: surface.bounds.midX * (1 + tanh(relative.roll * 1.8)),
+                                y: surface.bounds.midY * (1 - tanh(relative.pitch * 1.8)))
+            snowImpact.impactOccurred(intensity: intensity, at: point)
+            snowImpact.prepare()
+        } else {
+            fallbackImpact.impactOccurred(intensity: intensity)
+            fallbackImpact.prepare()
+        }
+    }
+    private var globeHapticsEnabled = false
+    private var lastSnowImpact = -Double.infinity
+
+    func start(recenterWhenStill: Bool, globeHaptics: Bool = false) {
+        if globeHapticsEnabled != globeHaptics { neutralAttitude = nil; pulseAttitude = nil }
+        globeHapticsEnabled = globeHaptics
+        recentersCard = recenterWhenStill
 #if DEBUG
         if let rawVector = ProcessInfo.processInfo.environment["FLIPMUSIC_SPATIAL_TEST_VECTOR"] {
             let components = rawVector.split(separator: ",").compactMap { Double($0) }
@@ -9125,26 +9729,21 @@ private final class SpatialArtworkMotionObserver {
         baseline = nil
         smoothed = detailChannel.parallax
         manager.deviceMotionUpdateInterval = motionUpdateInterval
-        var lastRotation: TimeInterval?
+        var stillness = PlayerCardStillness()
         manager.startDeviceMotionUpdates(to: .main) { [weak self] deviceMotion, _ in
             guard let self, let motion = deviceMotion else { return }
+            let rate = motion.rotationRate
+            snowRotation = SIMD3(rate.x, rate.y, rate.z)
+            if globeHapticsEnabled && manager.isDeviceMotionActive {
+                updateSnowImpact(motion)
+            }
+            let impulse = motion.userAcceleration
+            snowAcceleration = SIMD2(-impulse.x, impulse.y)
             let gravity = motion.gravity
-            if recenterWhenStill {
-                let rate = motion.rotationRate
-                let speedSquared = rate.x * rate.x + rate.y * rate.y + rate.z * rate.z
-                if lastRotation == nil || speedSquared > 0.055 * 0.055 {
-                    lastRotation = motion.timestamp
-                }
-                if let lastRotation, motion.timestamp - lastRotation >= 0.35 {
-                    // Adopt the held pose as neutral for the next movement.
-                    baseline = gravity
-                    smoothed = .zero
-                    if lastDetailPublished != .zero {
-                        lastDetailPublished = .zero
-                        detailChannel.parallax = .zero
-                    }
-                    return
-                }
+            if recentersCard && stillness.shouldRecenter(gravity: SIMD3(gravity.x, gravity.y, gravity.z), at: motion.timestamp) {
+                baseline = gravity
+                resetParallax()
+                return
             }
             if baseline == nil {
                 baseline = gravity
@@ -9176,17 +9775,32 @@ private final class SpatialArtworkMotionObserver {
     }
 
     func pause() {
+        neutralAttitude = nil
+        pulseAttitude = nil
+        globeHapticsEnabled = false
+        snowRotation = .zero
+        snowAcceleration = .zero
         manager.stopDeviceMotionUpdates()
         baseline = nil
+        if recentersCard { resetParallax() }
     }
 
     func stop() {
+        neutralAttitude = nil
+        pulseAttitude = nil
+        globeHapticsEnabled = false
+        snowRotation = .zero
+        snowAcceleration = .zero
         manager.stopDeviceMotionUpdates()
         baseline = nil
+        resetParallax()
+    }
+
+    private func resetParallax() {
         smoothed = .zero
         lastDetailPublished = .zero
         lastDetailPublishTime = .distantPast
-        detailChannel.parallax = .zero
+        if detailChannel.parallax != .zero { detailChannel.parallax = .zero }
     }
 }
 
@@ -9445,6 +10059,7 @@ private struct FluidPlayerPage: View, Equatable {
                         HStack(spacing: 13) {
                             RotatingPlayerArtwork(song: song, isPlaying: isPlaying)
                                 .frame(width: 48, height: 48)
+                                .snowObstacle(.artwork)
 
                             VStack(alignment: .leading, spacing: 5) {
                                 OneWayMarqueeTitle(text: song.title, color: palette.primaryText)
@@ -9517,7 +10132,7 @@ struct FlexPlayerPreview: View {
     var body: some View {
         NavigationStack {
         if closed {
-            Text("已退出悬停模式").accessibilityIdentifier("flex-preview-closed")
+            Text(String(localized: "Exited hover mode")).accessibilityIdentifier("flex-preview-closed")
         } else {
             GeometryReader { proxy in
             FlexPlayerView(
@@ -9597,15 +10212,15 @@ private struct NowPlayingShareSheet: View {
     @State private var isDownloadCaptureActive = false
 
     private var locationDescription: String {
-        guard location.isLocationSharingEnabled else { return "未附加地点" }
-        return location.placeName ?? "此刻"
+        guard location.isLocationSharingEnabled else { return String(localized: "No location attached") }
+        return location.placeName ?? String(localized: "This moment")
     }
 
     private var shareMessage: String {
         guard location.isLocationSharingEnabled else {
-            return "我正在听《\(song.title)》 - \(song.artist)。来自 FlipMusic"
+            return String(localized: "Listening to “\(String(describing: song.title))” by \(String(describing: song.artist)). Shared from FlipMusic.")
         }
-        return "我正在\(locationDescription)听《\(song.title)》 - \(song.artist)。来自 FlipMusic"
+        return String(localized: "Listening to “\(String(describing: song.title))” by \(String(describing: song.artist)) in \(String(describing: locationDescription)). Shared from FlipMusic.")
     }
 
     var body: some View {
@@ -9624,7 +10239,7 @@ private struct NowPlayingShareSheet: View {
                             .background(.black.opacity(0.16), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("关闭分享")
+                    .accessibilityLabel(String(localized: "Close sharing"))
 
                     Spacer()
 
@@ -9643,7 +10258,7 @@ private struct NowPlayingShareSheet: View {
                                 .background(.black.opacity(0.16), in: Circle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("下载分享图片")
+                        .accessibilityLabel(String(localized: "Download share image"))
                     }
                 }
                 .foregroundStyle(palette.primaryText)
@@ -9661,7 +10276,7 @@ private struct NowPlayingShareSheet: View {
                     .overlay {
                         ShareArtworkInteractionLayer(offset: $artworkOffset, scale: $artworkScale)
                     }
-                    .accessibilityLabel("拖动封面和黑胶调整位置")
+                    .accessibilityLabel(String(localized: "Drag the cover and record to reposition them"))
 
                 if isLyricsVisible {
                     ShareLyricsPreview(song: song, palette: palette)
@@ -9731,7 +10346,7 @@ private struct NowPlayingShareSheet: View {
                             .frame(width: 48, height: 48)
                     }
                     .buttonStyle(ShareRoundControlStyle())
-                    .accessibilityLabel(location.isLocationSharingEnabled ? "关闭位置分享" : "开启位置分享")
+                    .accessibilityLabel(location.isLocationSharingEnabled ? String(localized: "Turn off location sharing") : String(localized: "Turn on location sharing"))
 
                     Button {
                         isLyricsVisible.toggle()
@@ -9741,7 +10356,7 @@ private struct NowPlayingShareSheet: View {
                             .frame(width: 48, height: 48)
                     }
                     .buttonStyle(ShareRoundControlStyle(isPrimary: isLyricsVisible))
-                    .accessibilityLabel(isLyricsVisible ? "隐藏歌词" : "显示歌词")
+                    .accessibilityLabel(isLyricsVisible ? String(localized: "Hide lyrics") : String(localized: "Show lyrics"))
 
                     Button {
                         guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
@@ -9760,7 +10375,7 @@ private struct NowPlayingShareSheet: View {
                             } else {
                                 Image(systemName: "camera.fill")
                             }
-                            Text(capturedPhoto == nil ? "拍照" : "已拍照")
+                            Text(capturedPhoto == nil ? String(localized: "Take photo") : String(localized: "Photo taken"))
                                 .font(.subheadline.weight(.semibold))
                         }
                         .frame(maxWidth: .infinity)
@@ -9775,7 +10390,7 @@ private struct NowPlayingShareSheet: View {
                             .frame(width: 48, height: 48)
                     }
                     .buttonStyle(ShareRoundControlStyle(isPrimary: true))
-                    .accessibilityLabel("分享这一刻")
+                    .accessibilityLabel(String(localized: "Share this moment"))
                 }
                 .foregroundStyle(palette.primaryText)
                 .padding(.horizontal, 22)
@@ -9794,14 +10409,14 @@ private struct NowPlayingShareSheet: View {
         .sheet(isPresented: $isActivityPresented) {
             ActivityShareSheet(items: shareItems)
         }
-        .alert("当前设备无法使用相机", isPresented: $isCameraUnavailableAlertPresented) {
-            Button("好", role: .cancel) { }
+        .alert(String(localized: "Camera unavailable on this device"), isPresented: $isCameraUnavailableAlertPresented) {
+            Button(String(localized: "OK"), role: .cancel) { }
         }
-        .alert("分享图片", isPresented: Binding(
+        .alert(String(localized: "Share image"), isPresented: Binding(
             get: { downloadStatusMessage != nil },
             set: { if !$0 { downloadStatusMessage = nil } }
         )) {
-            Button("好", role: .cancel) {
+            Button(String(localized: "OK"), role: .cancel) {
                 downloadStatusMessage = nil
             }
         } message: {
@@ -9825,14 +10440,14 @@ private struct NowPlayingShareSheet: View {
             isDownloadCaptureActive = false
 
             guard let image else {
-                downloadStatusMessage = "暂时无法生成分享图片，请稍后再试。"
+                downloadStatusMessage = String(localized: "Couldn't create the share image. Please try again later.")
                 return
             }
 
             PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
                 guard status == .authorized || status == .limited else {
                     Task { @MainActor in
-                        downloadStatusMessage = "请在系统设置中允许 FlipMusic 添加照片后再下载。"
+                        downloadStatusMessage = String(localized: "Allow FlipMusic to add photos in Settings before downloading.")
                     }
                     return
                 }
@@ -9841,7 +10456,7 @@ private struct NowPlayingShareSheet: View {
                     PHAssetChangeRequest.creationRequestForAsset(from: image)
                 } completionHandler: { success, _ in
                     Task { @MainActor in
-                        downloadStatusMessage = success ? "已保存到照片。" : "保存失败，请稍后再试。"
+                        downloadStatusMessage = success ? String(localized: "Saved to Photos.") : String(localized: "Couldn't save. Please try again later.")
                     }
                 }
             }
@@ -9919,7 +10534,7 @@ private struct ShareLyricsPreview: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Text("暂无歌词")
+                Text(String(localized: "Lyrics unavailable"))
                     .font(.subheadline.weight(.semibold))
                     .opacity(0.62)
             }
@@ -10024,7 +10639,7 @@ private struct EditableShareSticker: View {
                 guard isDragging == false else { return }
                 onEdit()
             }
-            .accessibilityLabel("编辑标签 \(text)")
+            .accessibilityLabel(String(localized: "Edit tag \(String(describing: text))"))
     }
 }
 
@@ -10486,7 +11101,7 @@ private struct ShareMomentExportCard: View {
 @MainActor
 private final class NowPlayingShareLocation: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published private(set) var placeName: String?
-    @Published private(set) var statusText = "正在获取当前位置"
+    @Published private(set) var statusText = String(localized: "Getting your location")
     @Published private(set) var isLocating = false
     @Published private(set) var isLocationSharingEnabled = true
 
@@ -10501,29 +11116,29 @@ private final class NowPlayingShareLocation: NSObject, ObservableObject, CLLocat
 
     func refresh() {
         guard isLocationSharingEnabled else {
-            statusText = "位置分享已关闭"
+            statusText = String(localized: "Location sharing is off")
             return
         }
         guard CLLocationManager.locationServicesEnabled() else {
-            statusText = "定位服务未开启，分享时不会附上地点"
+            statusText = String(localized: "Location Services is off. Shared images won't include a location.")
             return
         }
 
         switch manager.authorizationStatus {
         case .notDetermined:
             isLocating = true
-            statusText = "正在请求位置权限"
+            statusText = String(localized: "Requesting location access")
             manager.requestWhenInUseAuthorization()
         case .authorizedAlways, .authorizedWhenInUse:
             isLocating = true
-            statusText = "正在获取当前位置"
+            statusText = String(localized: "Getting your location")
             manager.requestLocation()
         case .denied, .restricted:
             isLocating = false
-            statusText = "未允许位置权限，分享时不会附上地点"
+            statusText = String(localized: "Location access was denied. Shared images won't include a location.")
         @unknown default:
             isLocating = false
-            statusText = "暂时无法获取当前位置"
+            statusText = String(localized: "Current location unavailable")
         }
     }
 
@@ -10536,7 +11151,7 @@ private final class NowPlayingShareLocation: NSObject, ObservableObject, CLLocat
             geocoder.cancelGeocode()
             placeName = nil
             isLocating = false
-            statusText = "位置分享已关闭"
+            statusText = String(localized: "Location sharing is off")
         }
     }
 
@@ -10544,7 +11159,7 @@ private final class NowPlayingShareLocation: NSObject, ObservableObject, CLLocat
         guard manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse else {
             if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {
                 isLocating = false
-                statusText = "未允许位置权限，分享时不会附上地点"
+                statusText = String(localized: "Location access was denied. Shared images won't include a location.")
             }
             return
         }
@@ -10560,11 +11175,11 @@ private final class NowPlayingShareLocation: NSObject, ObservableObject, CLLocat
                 let parts = [placemark?.locality, placemark?.administrativeArea]
                     .compactMap { $0 }
                 let uniqueParts = Array(NSOrderedSet(array: parts)) as? [String] ?? parts
-                placeName = uniqueParts.isEmpty ? "此刻" : uniqueParts.joined(separator: " ")
-                statusText = placeName ?? "此刻"
+                placeName = uniqueParts.isEmpty ? String(localized: "This moment") : uniqueParts.joined(separator: " ")
+                statusText = placeName ?? String(localized: "This moment")
             } catch {
-                placeName = "此刻"
-                statusText = "未能识别具体地点，仍可继续分享"
+                placeName = String(localized: "This moment")
+                statusText = String(localized: "Couldn't identify this place. You can still share.")
             }
             isLocating = false
         }
@@ -10573,7 +11188,7 @@ private final class NowPlayingShareLocation: NSObject, ObservableObject, CLLocat
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         guard isLocationSharingEnabled else { return }
         isLocating = false
-        statusText = "未能获取当前位置，仍可继续分享"
+        statusText = String(localized: "Couldn't get your location. You can still share.")
     }
 }
 
@@ -10758,6 +11373,8 @@ private struct SyncedLyricsPairView: View {
     var maximumLineCount: Int? = nil
     var minimumTextScale: CGFloat = 1
 
+    @Environment(\.collectLyricSnow) private var collectSnow
+    @State private var snowMask: LyricSnowMask?
     @State private var lines: [SyncedLyricLine] = []
     @State private var displayedLine = ""
     @Environment(\.scenePhase) private var scenePhase
@@ -10777,16 +11394,24 @@ private struct SyncedLyricsPairView: View {
     var body: some View {
         ZStack(alignment: contentAlignment) {
             if lines.isEmpty == false {
-                    Text(displayedLine)
-                    .font(lyricFont(size: 36 * fontScale, text: displayedLine))
+                lyricText
                     .foregroundStyle(palette.primaryText)
-                    .lineLimit(maximumLineCount)
-                    .minimumScaleFactor(minimumTextScale)
-                    .allowsTightening(true)
-                    .fixedSize(horizontal: false, vertical: maximumLineCount == nil)
+                    .background {
+                        if collectSnow && !displayedLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            GeometryReader { proxy in
+                                let key = LyricSnowMask.Key(song: song.id, text: displayedLine, size: proxy.size)
+                                Color.clear.task(id: key) {
+                                    snowMask = LyricSnowMask(key: key, text: lyricText)
+                                }
+                                .preference(key: LyricSnowPreference.self, value: snowMask.flatMap {
+                                    $0.key == key ? LyricSnowSurface(mask: $0, frame: proxy.frame(in: .named("playback-snow-card"))) : nil
+                                })
+                            }
+                        }
+                    }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel("同步歌词")
+                    .accessibilityLabel(String(localized: "Synced lyrics"))
             }
         }
         .frame(
@@ -10820,6 +11445,15 @@ private struct SyncedLyricsPairView: View {
             }
         }
         .onChange(of: lines) { _, _ in refreshDisplayedLine() }
+    }
+
+    private var lyricText: some View {
+        Text(displayedLine)
+            .font(lyricFont(size: 36 * fontScale, text: displayedLine))
+            .lineLimit(maximumLineCount)
+            .minimumScaleFactor(minimumTextScale)
+            .allowsTightening(true)
+            .fixedSize(horizontal: false, vertical: maximumLineCount == nil)
     }
 
     private func refreshDisplayedLine() {
@@ -10901,7 +11535,7 @@ private struct RotatingPlayerArtwork: View {
                 }
                 .rotationEffect(.degrees(rotation))
         }
-        .accessibilityLabel("专辑封面")
+        .accessibilityLabel(String(localized: "Album artwork"))
         .accessibilityHidden(true)
     }
 }
@@ -10931,6 +11565,7 @@ private struct FluidPlayerProgress: View {
                     }
                 }
                 .frame(height: 3)
+                .snowObstacle(.progress)
 
                 HStack {
                     Text(formatTime(elapsed))
@@ -10954,7 +11589,7 @@ private struct FluidPlayerProgress: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("播放进度")
+        .accessibilityLabel(String(localized: "Playback progress"))
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
@@ -11323,18 +11958,18 @@ private struct CarouselPlayerOverlay: View {
     private func playerDescription(for song: DemoSong) -> String {
         let titleText = "\(song.title) \(song.artist)".lowercased()
         if titleText.contains("hip") || titleText.contains("rap") {
-            return "Conscious hip hop with sharp rhythm, warm texture, and forward motion"
+            return String(localized: "Conscious hip hop with sharp rhythm, warm texture, and forward motion")
         }
         if titleText.contains("dance") || titleText.contains("club") || titleText.contains("dua") {
-            return "Polished dance pop with bright hooks and clean late-night momentum"
+            return String(localized: "Polished dance pop with bright hooks and clean late-night momentum")
         }
         if titleText.contains("soundtrack") || titleText.contains("score") {
-            return "Cinematic detail, wide dynamics, and a spacious emotional arc"
+            return String(localized: "Cinematic detail, wide dynamics, and a spacious emotional arc")
         }
         if titleText.contains("r&b") || titleText.contains("weeknd") {
-            return "Smooth R&B color with soft pressure, glossy space, and slow burn"
+            return String(localized: "Smooth R&B color with soft pressure, glossy space, and slow burn")
         }
-        return "A focused listen with rich color, clear movement, and an easy repeat feel"
+        return String(localized: "A focused listen with rich color, clear movement, and an easy repeat feel")
     }
 }
 
@@ -11865,7 +12500,14 @@ private final class PlayerArtworkWarmupCache {
     static let shared = PlayerArtworkWarmupCache()
 
     private let artworkCache = NSCache<NSNumber, UIImage>()
-    private var warmingIDs = Set<Int>()
+    private let loadingQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "FlipMusic.artwork"
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+    private var pendingLoads: [Int: BlockOperation] = [:]
     private var revisionTokens: [Int: PlayerArtworkRevisionToken] = [:]
 
     private init() {
@@ -11885,29 +12527,32 @@ private final class PlayerArtworkWarmupCache {
         return token
     }
 
-    func preload(songs: [DemoSong]) {
-        let pending = songs.filter { song in
-            guard song.artworkImage != nil || song.mediaItem != nil,
-                  artwork(for: song) == nil else { return false }
-            return warmingIDs.insert(song.id).inserted
-        }
-        guard !pending.isEmpty else { return }
-
-        Task(priority: .utility) { @MainActor [weak self] in
-            guard let self else { return }
-            // Opening the card schedules artwork work; it must not extract
-            // several MediaPlayer images in the same UI update.
-            await Task.yield()
-            defer { pending.forEach { self.warmingIDs.remove($0.id) } }
-            for song in pending {
-                guard !Task.isCancelled else { return }
-                guard let source = song.artworkImage
-                    ?? song.mediaItem?.artwork?.image(at: CGSize(width: 320, height: 320)),
-                      let image = await source.byPreparingForDisplay() else { continue }
-                let key = NSNumber(value: song.id)
-                artworkCache.setObject(image, forKey: key)
-                token(for: song.id).markUpdated()
+    func preload(songs: [DemoSong], visible: Bool = false) {
+        for song in songs {
+            guard artwork(for: song) == nil else { continue }
+            if let pending = pendingLoads[song.id] {
+                if visible { pending.queuePriority = .veryHigh }
+                continue
             }
+            let providedImage = song.artworkImage
+            let item = song.mediaItem
+            let id = song.id
+            guard providedImage != nil || item != nil else { continue }
+            let load = BlockOperation { [weak self] in
+                let source = providedImage ?? item?.artwork?.image(at: CGSize(width: 320, height: 320))
+                let image = source?.preparingForDisplay() ?? source
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.pendingLoads.removeValue(forKey: id)
+                    if let image {
+                        self.artworkCache.setObject(image, forKey: NSNumber(value: id))
+                        self.token(for: id).markUpdated()
+                    }
+                }
+            }
+            load.queuePriority = visible ? .veryHigh : .normal
+            pendingLoads[id] = load
+            loadingQueue.addOperation(load)
         }
     }
 }
@@ -11917,7 +12562,7 @@ private struct UpNextCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("接下来")
+            Text(String(localized: "Queued"))
                 .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(.white.opacity(0.55))
 
@@ -11984,7 +12629,7 @@ private struct TopSettingsButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("我的音乐")
+        .accessibilityLabel(String(localized: "My Music"))
         .accessibilityIdentifier("open-my-music")
     }
 }
@@ -12127,7 +12772,7 @@ private struct PlayerPill: View {
         }
         .overlay(alignment: .top) {
             if isMoodSeeking {
-                Text(boundedDragOffset >= 0 ? "更兴奋" : "更安静")
+                Text(boundedDragOffset >= 0 ? String(localized: "More energy") : String(localized: "Calmer"))
                     .font(.system(size: 11, weight: .black))
                     .foregroundStyle(.white.opacity(0.88))
                     .padding(.horizontal, 10)
@@ -13265,7 +13910,7 @@ private struct PlayerPillSongText: View {
                 .opacity(isLoading ? 0 : 1)
                 .scaleEffect(isLoading ? 0.98 : 1, anchor: .leading)
 
-                Text("歌曲加载中")
+                Text(String(localized: "Loading song"))
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
@@ -13364,7 +14009,7 @@ private extension View {
 }
 
 private extension UIImage {
-    var playerBackdropImage: UIImage? {
+    nonisolated var playerBackdropImage: UIImage? {
         let targetSize = CGSize(width: 44, height: 88)
         let renderer = UIGraphicsImageRenderer(size: targetSize)
         return renderer.image { context in
@@ -13428,7 +14073,7 @@ private extension UIImage {
         return UIColor(red: red / count, green: green / count, blue: blue / count, alpha: 1)
     }
 
-    var magicAverageColor: UIColor? {
+    nonisolated var magicAverageColor: UIColor? {
         let side = 64
         let size = CGSize(width: side, height: side)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -13603,7 +14248,7 @@ private extension UIColor {
         return linear(red) * 0.2126 + linear(green) * 0.7152 + linear(blue) * 0.0722
     }
 
-    convenience init(songPalette colors: [Color]) {
+    nonisolated convenience init(songPalette colors: [Color]) {
         let resolved = colors.first?.resolve(in: EnvironmentValues()) ?? Color.Resolved(red: 0.12, green: 0.12, blue: 0.14)
         self.init(
             red: CGFloat(resolved.red),
@@ -13854,13 +14499,13 @@ private extension Array where Element == ITunesTrack {
 }
 
 private extension MPMediaItem {
-    var safePlaybackStoreID: String? {
+    nonisolated var safePlaybackStoreID: String? {
         let id = playbackStoreID
         return id.isEmpty || id == "0" ? nil : id
     }
 }
 
-private struct DemoSong: Identifiable, Equatable {
+nonisolated private struct DemoSong: Identifiable, Equatable {
     let id: Int
     let title: String
     let artist: String
@@ -13878,7 +14523,7 @@ private struct DemoSong: Identifiable, Equatable {
     let magicColor: Color
     let source: DemoSongSource
 
-    init(
+    nonisolated init(
         id: Int,
         title: String,
         artist: String,
@@ -14106,7 +14751,7 @@ private struct HomeInteractiveSongSquare: View {
             .onTapGesture(perform: onTap)
             .contextMenu {
                 Button(role: .destructive, action: onDislike) {
-                    Label("不推荐这首", systemImage: "hand.thumbsdown")
+                    Label(String(localized: "Recommend this song less"), systemImage: "hand.thumbsdown")
                 }
             }
             .scaleEffect(gravity.scale)
@@ -14128,18 +14773,21 @@ private struct SongArtworkLayer: View {
     let song: DemoSong
     let contentMode: ContentMode
     let alignment: Alignment
+    let thumbnail: Bool
     private let artworkCache = PlayerArtworkWarmupCache.shared
-    @StateObject private var artworkToken: PlayerArtworkRevisionToken
+    @ObservedObject private var artworkToken: PlayerArtworkRevisionToken
 
     init(
         song: DemoSong,
         contentMode: ContentMode = .fill,
-        alignment: Alignment = .center
+        alignment: Alignment = .center,
+        thumbnail: Bool = false
     ) {
+        self.thumbnail = thumbnail
         self.song = song
         self.contentMode = contentMode
         self.alignment = alignment
-        _artworkToken = StateObject(
+        _artworkToken = ObservedObject(
             wrappedValue: PlayerArtworkWarmupCache.shared.token(for: song.id)
         )
     }
@@ -14152,7 +14800,9 @@ private struct SongArtworkLayer: View {
                 .resizable()
                 .aspectRatio(contentMode: contentMode)
         } else if let artworkURL = song.artworkURL,
-                  let url = URL(string: artworkURL) {
+                  let url = URL(string: thumbnail && ChristmasPlaylist.storeIDs.contains(song.storeID ?? "")
+                                ? artworkURL.replacingOccurrences(of: "/1200x1200bb.jpg", with: "/400x400bb.jpg")
+                                : artworkURL) {
             AsyncImage(url: url, transaction: Transaction(animation: nil)) { phase in
                 if case let .success(image) = phase {
                     image
@@ -14168,7 +14818,7 @@ private struct SongArtworkLayer: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
         .task(id: song.id) {
-            artworkCache.preload(songs: [song])
+            artworkCache.preload(songs: [song], visible: true)
         }
     }
 }
@@ -14198,12 +14848,12 @@ private struct SongSquare: View {
                         .rotationEffect(.degrees(-3))
                         .offset(x: -4, y: -2)
 
-                    SongArtworkLayer(song: song)
+                    SongArtworkLayer(song: song, thumbnail: true)
                         .frame(width: side - 18, height: side - 18)
                         .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .offset(y: -3)
                 } else {
-                    SongArtworkLayer(song: song)
+                    SongArtworkLayer(song: song, thumbnail: true)
                         .frame(width: side, height: side)
                         .clipped()
                 }
@@ -14261,7 +14911,7 @@ private struct SongSquare: View {
             .overlay(alignment: .bottomLeading) {
                 if song.isAlbumCard {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("ALBUM")
+                        Text(String(localized: "ALBUM"))
                             .font(.system(size: 8, weight: .black, design: .rounded))
                             .foregroundStyle(.white.opacity(0.72))
 
@@ -14485,14 +15135,14 @@ private struct DuoQueueSheet: View {
         NavigationStack {
             List {
                 if playlists.count > 1 {
-                    Picker("首页播放列表", selection: Binding(get: { playlistSelection }, set: onSelectPlaylist)) {
+                    Picker(String(localized: "Home playlist"), selection: Binding(get: { playlistSelection }, set: onSelectPlaylist)) {
                         ForEach(playlists) { option in
                             Text(option.displayTitle).tag(option.id)
                         }
                     }
                 }
                 if songs.isEmpty {
-                    Text("暂无播放队列").foregroundStyle(.secondary)
+                    Text(String(localized: "Your queue is empty")).foregroundStyle(.secondary)
                 }
                 ForEach(songs) { song in
                     Button {
@@ -14513,10 +15163,10 @@ private struct DuoQueueSheet: View {
                     }
                 }
             }
-            .navigationTitle("播放队列")
+            .navigationTitle(String(localized: "Play queue"))
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    Button(String(localized: "Done")) { dismiss() }
                 }
             }
         }

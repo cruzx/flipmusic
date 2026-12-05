@@ -1,0 +1,4 @@
+"NSAppleMusicUsageDescription" = "Access your Apple Music library to browse and play your music and save playlists you choose to create.";
+"NSCameraUsageDescription" = "Take a photo to share with your current song and location.";
+"NSLocationWhenInUseUsageDescription" = "Include your current location when sharing a song.";
+"NSPhotoLibraryAddUsageDescription" = "Save your song sharing images to Photos.";

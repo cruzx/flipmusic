@@ -34,6 +34,44 @@ final class musicfindUITests: XCTestCase {
     }
 
     @MainActor
+    func testHomeColumnsKeepMovingAfterScrollAndPlayerDismissal() async throws {
+        let app = XCUIApplication()
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let pill = app.descendants(matching: .any)["bottom-player-song"].firstMatch
+        XCTAssertTrue(pill.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["正在加载曲库"].waitForNonExistence(timeout: 20))
+
+        func verifyMotion() async throws {
+            let tiles = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "home-cover-"))
+            let tile = try XCTUnwrap(tiles.allElementsBoundByIndex.first {
+                app.frame.midY - 140 < $0.frame.midY && $0.frame.midY < app.frame.midY + 140
+            })
+            let tracked = app.buttons[tile.identifier]
+            var positions = [tracked.frame.midY]
+            for _ in 0..<3 {
+                try await Task.sleep(for: .seconds(2))
+                positions.append(tracked.frame.midY)
+            }
+            XCTAssertGreaterThan(positions.max()! - positions.min()!, 2, "首页封面位置停住：\(positions)")
+        }
+
+        try await Task.sleep(for: .seconds(24))
+        try await verifyMotion()
+        app.scrollViews.firstMatch.swipeUp()
+        try await Task.sleep(for: .seconds(5))
+        try await verifyMotion()
+        let start = pill.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 4, dy: 0)))
+        let close = app.buttons["关闭播放器"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        close.tap()
+        XCTAssertTrue(pill.waitForExistence(timeout: 5))
+        try await Task.sleep(for: .seconds(5))
+        try await verifyMotion()
+    }
+
+    @MainActor
     func testPlayerCardOpensAndDismisses() {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
@@ -58,6 +96,14 @@ final class musicfindUITests: XCTestCase {
         cardScreenshot.name = "Player card with simulated tilt"
         cardScreenshot.lifetime = .keepAlways
         add(cardScreenshot)
+        let snowMenu = app.buttons["雪景效果"]
+        for style in ["下雪", "水晶球"] {
+            snowMenu.tap()
+            let option = app.buttons[style].firstMatch
+            XCTAssertTrue(option.waitForExistence(timeout: 3))
+            option.tap()
+            XCTAssertEqual(snowMenu.value as? String, style)
+        }
         close.tap()
         XCTAssertTrue(pill.waitForExistence(timeout: 5))
 
