@@ -1,3 +1,4 @@
+import NaturalLanguage
 //
 //  ContentView.swift
 //  musicfind
@@ -8213,6 +8214,159 @@ private extension View {
     }
 }
 
+private enum PlaybackLyricStyle: String { case stickers, standard }
+
+private struct PlaybackEffectsSheet: View {
+    @Binding var snowStyle: PlaybackSnowStyle
+    @AppStorage("playbackLyricStyle") private var lyricStyle = PlaybackLyricStyle.stickers
+    @State private var lyricsTab = false
+    @Environment(\.dismiss) private var dismiss
+
+    let tint: Color
+    let songTitle: String
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var underline
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 16) {
+                tab("Player effects", lyrics: false)
+                tab("Lyric effects", lyrics: true)
+                Spacer(minLength: 0)
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
+                        .frame(width: 30, height: 30).background(.white.opacity(0.09), in: Circle())
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(Text("Done"))
+            }
+            HStack(spacing: 9) {
+                if lyricsTab {
+                    card("Stickers", selected: lyricStyle == .stickers, action: { lyricStyle = .stickers }) {
+                        HStack(spacing: 0) {
+                            ForEach(Array(sample.enumerated()), id: \.offset) { index, character in
+                                Image(uiImage: CutPaperLyrics.tile(character, index: index, size: 23, scale: displayScale))
+                                    .offset(y: CGFloat([1, -2, 0, 2][index % 4]))
+                            }
+                        }
+                        .rotationEffect(.degrees(-5))
+                        .shadow(color: .black.opacity(0.4), radius: 2, y: 3)
+                        .padding(.horizontal, 12)
+                    }
+                    card("Default", selected: lyricStyle == .standard, action: { lyricStyle = .standard }) {
+                        Text(verbatim: sample).font(.system(size: 27, weight: .bold, design: .rounded))
+                            .foregroundStyle(.linearGradient(colors: [.white, .white.opacity(0.74)], startPoint: .top, endPoint: .bottom))
+                            .padding(.horizontal, 10)
+                    }
+                } else {
+                    card("Snow Globe", selected: snowStyle == .globe, action: { snowStyle = .globe }) {
+                        snowPreview(globe: true)
+                    }
+                    card("Snowfall", selected: snowStyle == .falling, action: { snowStyle = .falling }) {
+                        snowPreview(globe: false)
+                    }
+                    card("Off", selected: snowStyle == .off, action: { snowStyle = .off }) {
+                        Image(systemName: "circle.slash").font(.system(size: 26, weight: .thin))
+                            .foregroundStyle(.white.opacity(0.42))
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20).padding(.top, 22)
+        .foregroundStyle(.white)
+        .presentationBackground {
+            ZStack {
+                Color(white: 0.075)
+                LinearGradient(colors: [tint.opacity(0.18), .clear], startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+        }
+    }
+
+    private var sample: String {
+        let word = songTitle.split(whereSeparator: { $0.isWhitespace }).first
+        return String((word ?? "Music").prefix(6))
+    }
+
+    private func tab(_ title: LocalizedStringKey, lyrics: Bool) -> some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { lyricsTab = lyrics }
+        } label: {
+            Text(title).font(.headline).foregroundStyle(.white.opacity(lyricsTab == lyrics ? 1 : 0.55))
+                .frame(minHeight: 44)
+                .overlay(alignment: .bottomLeading) {
+                    if lyricsTab == lyrics {
+                        Capsule().fill(.white).frame(width: 20, height: 2)
+                            .matchedGeometryEffect(id: "tab", in: underline)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(lyricsTab == lyrics ? .isSelected : [])
+    }
+
+    private func card<Preview: View>(_ title: LocalizedStringKey, selected: Bool, action: @escaping () -> Void,
+                                     @ViewBuilder preview: () -> Preview) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 0) {
+                preview().lineLimit(1).minimumScaleFactor(0.6)
+                    .frame(maxWidth: .infinity).frame(height: 90).accessibilityHidden(true)
+                Text(title).font(.subheadline.weight(.semibold)).padding(.horizontal, 10).padding(.bottom, 12)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white.opacity(selected ? 0.115 : 0.045))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(selected ? 0.65 : 0.09)) }
+            .overlay(alignment: .topTrailing) {
+                if selected {
+                    Image(systemName: "checkmark.circle.fill").font(.caption).padding(8).accessibilityHidden(true)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func snowPreview(globe: Bool) -> some View {
+        Canvas { context, size in
+            let scale = min(size.width / 108, size.height / 88)
+            var ctx = context
+            ctx.translateBy(x: size.width / 2, y: size.height / 2)
+            ctx.scaleBy(x: scale, y: scale)
+            let ice = Color(red: 0.77, green: 0.87, blue: 0.93)
+            if globe {
+                // Two sparse orbits imply suspended motion without drawing a vessel.
+                ctx.rotate(by: .degrees(-28))
+                for orbit in 0..<2 {
+                    for i in 0..<29 {
+                        let t = Double(i) * 2 * .pi / 29
+                        let x = cos(t) * (orbit == 0 ? 30 : 15)
+                        let y = sin(t) * (orbit == 0 ? 13 : 24)
+                        let depth = (sin(t + Double(orbit)) + 1) * 0.5
+                        let r = 0.65 + depth * 1.05
+                        ctx.fill(Path(ellipseIn: CGRect(x: x-r, y: y-r, width: 2*r, height: 2*r)),
+                                 with: .color(ice.opacity(0.24 + 0.72 * depth)))
+                    }
+                }
+            } else {
+                for column in 0..<5 {
+                    let count = [3, 5, 6, 4, 3][column]
+                    for row in 0..<count {
+                        let depth = Double(row + 1) / Double(count)
+                        let x = Double(column - 2) * 12 - Double(row) * 2.1 + 4
+                        let y = Double(row) * 8 - Double(count - 1) * 4 + Double([0, -5, 3, 0, 5][column])
+                        let r = 0.75 + depth * 1.15
+                        ctx.fill(Path(ellipseIn: CGRect(x: x-r, y: y-r, width: 2*r, height: 2*r)),
+                                 with: .color(ice.opacity(0.20 + 0.75 * depth)))
+                    }
+                }
+            }
+        }
+    }
+
+}
+
 private struct FluidPlayerOverlay: View {
     private enum SwipeAxis {
         case horizontal
@@ -8299,7 +8453,7 @@ private struct FluidPlayerOverlay: View {
                         }
                     }
                     .compositingGroup()
-                .modifier(CardBeatRipples(song: currentSong, active: usesCardChrome && !isLandscape && visualsActive && isPlaying && !accessibilityReduceMotion, economy: economyMode, snow: usesCardChrome && !isLandscape ? snowGlobe : nil, snowStyle: snowStyle, animateSnow: playbackVisualsActive && !accessibilityReduceMotion, motion: spatialMotion, obstacles: snowControls, lyricSurface: lyricSnowSurface))
+                .modifier(CardBeatRipples(song: currentSong, active: usesCardChrome && !isLandscape && visualsActive && isPlaying && !accessibilityReduceMotion, economy: economyMode, snow: usesCardChrome && !isLandscape && snowStyle != .off ? snowGlobe : nil, snowStyle: snowStyle, animateSnow: playbackVisualsActive && !accessibilityReduceMotion, motion: spatialMotion, obstacles: snowControls, lyricSurface: lyricSnowSurface))
                 }
 
                 ForEach(backdropSongs) { song in
@@ -8373,18 +8527,7 @@ private struct FluidPlayerOverlay: View {
                             } label: {
                                 cardToolIcon("snowflake", tint: palette.primaryText)
                             }
-                            .accessibilityLabel(String(localized: "Snow effects"))
-                            .accessibilityValue(snowStyle == .globe ? String(localized: "Snow Globe") : String(localized: "Snowfall"))
-                            .popover(isPresented: $showsSnowOptions, arrowEdge: .top) {
-                                VStack(spacing: 0) {
-                                    snowOption(.globe, icon: "🔮", name: String(localized: "Snow Globe"))
-                                    Divider()
-                                    snowOption(.falling, icon: "🌨️", name: String(localized: "Snowfall"))
-                                }
-                                .padding(.horizontal, 12)
-                                .frame(width: 172)
-                                .presentationCompactAdaptation(.popover)
-                            }
+                            .accessibilityLabel(String(localized: "Player effects"))
                         } else {
                             Button { isShareComposerPresented = true } label: {
                                 cardToolIcon("square.and.arrow.up", tint: palette.primaryText)
@@ -8401,7 +8544,8 @@ private struct FluidPlayerOverlay: View {
             .background(.clear)
             .contentShape(Rectangle())
         }
-        .environment(\.collectLyricSnow, snowGlobe != nil && snowStyle == .falling && !isLandscape)
+        .environment(\.collectLyricSnow, snowGlobe != nil && !isLandscape && snowStyle != .off)
+        .environment(\.globeLyricCollision, snowStyle == .globe)
         .onPreferenceChange(LyricSnowPreference.self) { lyricSnowSurface = $0 }
         .coordinateSpace(name: "playback-snow-card")
         .onPreferenceChange(SnowControlFrames.self) { frames in
@@ -8466,6 +8610,11 @@ private struct FluidPlayerOverlay: View {
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
             spatialMotion.updateThermalState(ProcessInfo.processInfo.thermalState)
         }
+        .sheet(isPresented: $showsSnowOptions) {
+            PlaybackEffectsSheet(snowStyle: $snowStyle, tint: currentSong.magicColor, songTitle: currentSong.title)
+                .presentationDetents([.height(244), .large])
+                .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $isShareComposerPresented) {
             NowPlayingShareSheet(song: currentSong)
                 .interactiveDismissDisabled()
@@ -8474,27 +8623,6 @@ private struct FluidPlayerOverlay: View {
 
     private var isTransitioning: Bool {
         targetIndex != nil
-    }
-
-    private func snowOption(_ style: PlaybackSnowStyle, icon: String, name: String) -> some View {
-        Button {
-            snowStyle = style
-            showsSnowOptions = false
-        } label: {
-            HStack(spacing: 10) {
-                Text(icon)
-                Text(name)
-                Spacer()
-                if snowStyle == style {
-                    Image(systemName: "checkmark").font(.subheadline.bold())
-                }
-            }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(name)
-        .accessibilityAddTraits(snowStyle == style ? .isSelected : [])
     }
 
     private func cardToolIcon(_ symbol: String, tint: Color) -> some View {
@@ -8865,9 +8993,10 @@ private struct CardBeatRipples: ViewModifier {
                                 Canvas { context, size in
                                     let time = frame.date.timeIntervalSinceReferenceDate
                                     switch snowStyle {
+                                    case .off: break
                                     case .globe:
                                         snow.draw(in: context, size: size, time: time, packets: packets,
-                                                  shake: motion.snowAcceleration, rotation: motion.snowRotation, animate: animateSnow, obstacles: obstacles)
+                                                  shake: motion.snowAcceleration, rotation: motion.snowRotation, animate: animateSnow, obstacles: obstacles, lyricSurface: lyricSurface)
                                     case .falling:
                                         snow.drawSnowfall(in: context, size: size, time: time, animate: animateSnow, surface: lyricSurface, shake: motion.snowAcceleration)
                                     }
@@ -8916,7 +9045,7 @@ private struct PlayerCardTilt: ViewModifier {
         content
             .rotation3DEffect(.degrees(-Double(tilt.height) * 12), axis: (x: 1, y: 0, z: 0), perspective: 0.65)
             .rotation3DEffect(.degrees(Double(tilt.width) * 16), axis: (x: 0, y: 1, z: 0), perspective: 0.65)
-            .animation(.easeOut(duration: tilt == .zero ? 0.48 : 0.15), value: tilt)
+            .animation(.easeOut(duration: tilt == .zero ? 0.64 : 0.15), value: tilt)
     }
 }
 
@@ -9586,27 +9715,13 @@ private final class SpatialMotionChannel: ObservableObject {
 }
 
 struct PlayerCardStillness {
-    private var anchor: SIMD3<Double>?
-    private var stableSince: TimeInterval = 0
     private var isCentered = false
 
-    mutating func shouldRecenter(gravity: SIMD3<Double>, at time: TimeInterval) -> Bool {
-        guard let anchor else {
-            self.anchor = gravity
-            stableSince = time
-            return false
-        }
-
-        // Compare against a fixed pose so a slow, deliberate tilt still accumulates.
-        let delta = gravity - anchor
-        let tolerance = isCentered ? 0.065 : 0.05
-        if delta.x * delta.x + delta.y * delta.y + delta.z * delta.z > tolerance * tolerance {
-            self.anchor = gravity
-            stableSince = time
-            isCentered = false
-        } else if time - stableSince >= 0.35 {
-            isCentered = true
-        }
+    mutating func shouldRecenter(rotationRate: SIMD3<Double>) -> Bool {
+        // Different enter/exit thresholds reject small hand tremors without a dwell timer.
+        let threshold = isCentered ? 0.055 : 0.030
+        isCentered = rotationRate.x * rotationRate.x + rotationRate.y * rotationRate.y
+            + rotationRate.z * rotationRate.z <= threshold * threshold
         return isCentered
     }
 }
@@ -9740,7 +9855,7 @@ private final class SpatialArtworkMotionObserver {
             let impulse = motion.userAcceleration
             snowAcceleration = SIMD2(-impulse.x, impulse.y)
             let gravity = motion.gravity
-            if recentersCard && stillness.shouldRecenter(gravity: SIMD3(gravity.x, gravity.y, gravity.z), at: motion.timestamp) {
+            if recentersCard && stillness.shouldRecenter(rotationRate: snowRotation) {
                 baseline = gravity
                 resetParallax()
                 return
@@ -10007,9 +10122,7 @@ private struct FluidPlayerPage: View, Equatable {
                             fontScale: 1.5,
                             verticalOffset: 0,
                             containerHeight: lyricsRegionHeight,
-                            contentAlignment: .leading,
-                            maximumLineCount: 4,
-                            minimumTextScale: 0.62
+                            contentAlignment: .leading
                         )
                         .frame(
                             width: lyricsRegionWidth,
@@ -10514,7 +10627,8 @@ private struct ShareLyricsPreview: View {
             trackName: song.title,
             artistName: song.artist,
             albumName: song.mediaItem?.albumTitle,
-            duration: song.mediaItem?.playbackDuration
+            duration: song.mediaItem?.playbackDuration,
+            storeID: song.storeID ?? song.mediaItem?.safePlaybackStoreID
         )
     }
 
@@ -11363,6 +11477,170 @@ private struct OneWayMarqueeTitle: View {
     }
 }
 
+/// Small reusable printed tiles. The same letter keeps its angle while the line moves.
+@MainActor
+private enum CutPaperLyrics {
+    static let cache = NSCache<NSString, UIImage>()
+
+    static func tile(_ character: Character, index: Int, size: CGFloat, scale: CGFloat) -> UIImage {
+        let variant = (index + Int(character.unicodeScalars.first?.value ?? 0)) % 7
+        let key = "\(character)|\(variant)|\(size)|\(scale)" as NSString
+        let tile: UIImage
+        if let cached = cache.object(forKey: key) {
+            tile = cached
+        } else {
+            let weight: UIFont.Weight = variant.isMultiple(of: 2) ? .bold : .heavy
+            let base = UIFont.systemFont(ofSize: size * (0.82 + CGFloat(variant % 3) * 0.04), weight: weight)
+            let descriptor = variant % 3 == 0 ? base.fontDescriptor.withDesign(.serif) : nil
+            let font = descriptor.map { UIFont(descriptor: $0, size: base.pointSize) } ?? base
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor(white: 0.12, alpha: 1)]
+            let letter = String(character) as NSString
+            let measured = letter.size(withAttributes: attrs)
+            let paper = CGSize(width: ceil(measured.width + size * 0.09), height: ceil(font.lineHeight))
+            let bounds = CGSize(width: paper.width + 2, height: paper.height + size * 0.24)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scale
+            tile = UIGraphicsImageRenderer(size: bounds, format: format).image { renderer in
+                let ctx = renderer.cgContext
+                ctx.translateBy(x: bounds.width / 2, y: bounds.height / 2 + CGFloat(variant % 3 - 1) * size * 0.05)
+                ctx.rotate(by: CGFloat(variant - 3) * 0.033)
+                UIColor(red: 1, green: 0.96 - CGFloat(variant % 3) * 0.025, blue: 0.89, alpha: 1).setFill()
+                ctx.fill(CGRect(x: -paper.width / 2, y: -paper.height / 2, width: paper.width, height: paper.height))
+                letter.draw(at: CGPoint(x: -measured.width / 2, y: -measured.height / 2), withAttributes: attrs)
+            }
+            cache.setObject(tile, forKey: key, cost: Int(bounds.width * bounds.height * scale * scale * 4))
+            cache.totalCostLimit = 8 * 1024 * 1024
+        }
+        return tile
+    }
+}
+
+private struct PaperLyricSentence: View {
+    let text: String
+    let size: CGFloat
+    let scale: CGFloat
+    let animate: Bool
+    let centered: Bool
+    var glyphTimes: [TimeInterval]
+    var playbackTime: TimeInterval
+
+    var body: some View {
+        let words = Self.words(in: text)
+        let tiles = words.enumerated().map { offset, word in
+            word.text.enumerated().map { index, character in
+                Image(uiImage: CutPaperLyrics.tile(character, index: word.start + index, size: size, scale: scale))
+            }
+        }
+        let revealTimes = wordRevealTimes(words)
+        let spaces = words.map(\.spaceBefore)
+        PaperLyricCanvas(words: tiles, spaces: spaces, gap: size * 0.25, centered: centered,
+                         glyphTimes: revealTimes, playbackTime: playbackTime, flipTimedGlyphs: animate)
+    }
+
+    private func wordRevealTimes(_ words: [(text: String, start: Int, spaceBefore: Bool)]) -> [TimeInterval] {
+        var revealTimes = glyphTimes
+        var glyphIndex = 0
+        for word in words {
+            let end = glyphIndex + word.text.count
+            // Use the first letter's cue for Latin words, including accented forms.
+            if end <= revealTimes.count, end > glyphIndex + 1,
+               word.text.range(of: #"\p{script=Latin}"#, options: .regularExpression) != nil {
+                let onset = revealTimes[glyphIndex]
+                for index in (glyphIndex + 1)..<end { revealTimes[index] = onset }
+            }
+            glyphIndex = end
+        }
+        return revealTimes
+    }
+
+    private static func words(in text: String) -> [(text: String, start: Int, spaceBefore: Bool)] {
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.string = text
+        let starts = Set(tokenizer.tokens(for: text.startIndex..<text.endIndex).map(\.lowerBound))
+        var result: [(text: String, start: Int, spaceBefore: Bool)] = []
+        var space = true
+        for (offset, index) in text.indices.enumerated() {
+            let character = text[index]
+            if character.isWhitespace { space = true; continue }
+            if space || starts.contains(index) || result.isEmpty {
+                result.append((String(character), offset, space))
+            } else {
+                result[result.count - 1].text.append(character)
+            }
+            space = false
+        }
+        return result
+    }
+}
+
+private struct PaperLyricCanvas: View {
+    let words: [[Image]]
+    let spaces: [Bool]
+    let gap: CGFloat
+    let centered: Bool
+    let glyphTimes: [TimeInterval]
+    let playbackTime: TimeInterval
+    let flipTimedGlyphs: Bool
+    var body: some View {
+        Canvas { context, bounds in
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            var placements: [(GraphicsContext.ResolvedImage, CGRect)] = []
+            var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
+            for (wordIndex, word) in words.enumerated() {
+                let images = word.map { context.resolve($0) }
+                let width = images.reduce(CGFloat.zero) { $0 + $1.size.width }
+                let factor = min(1, bounds.width / max(width, 1))
+                let space = x > 0 && spaces[wordIndex] ? gap : 0
+                if x > 0 && x + space + width * factor > bounds.width {
+                    x = 0
+                    y += rowHeight
+                    rowHeight = 0
+                } else { x += space }
+                for image in images {
+                    let rect = CGRect(x: x, y: y, width: image.size.width * factor, height: image.size.height * factor)
+                    placements.append((image, rect))
+                    x += rect.width
+                    rowHeight = max(rowHeight, rect.height)
+                }
+            }
+            let height = y + rowHeight
+            let fit = min(1, bounds.height / max(1, height))
+            context.translateBy(x: 0, y: (bounds.height - height * fit) * (centered ? 0.5 : 1))
+            context.scaleBy(x: fit, y: fit)
+            for (i, placement) in placements.enumerated() {
+                guard glyphTimes.indices.contains(i) else { break }
+                let elapsed = playbackTime - glyphTimes[i]
+                let phase = elapsed < 0 ? 0 : (flipTimedGlyphs ? min(1, (elapsed + 0.01) / 0.10) : 1)
+                if phase == 0 { break }
+                let (image, rect) = placement
+                if phase >= 1 {
+                    context.draw(image, in: rect)
+                    continue
+                }
+                // Project horizontal strips about the fixed lower edge of the card.
+                let angle = .pi / 2 * pow(1 - phase, 1.45)
+                let depth = sin(angle) * 0.24
+                let height = cos(angle)
+                var face = context
+                face.addFilter(.brightness(-0.24 * sin(angle)))
+                for strip in 0..<8 {
+                    let bottom = CGFloat(strip) / 8
+                    let top = CGFloat(strip + 1) / 8
+                    let perspective = 1 / (1 + depth * (bottom + top) / 2)
+                    let y0 = rect.maxY - rect.height * height * bottom / (1 + depth * bottom)
+                    let y1 = rect.maxY - rect.height * height * top / (1 + depth * top)
+                    let width = rect.width * perspective
+                    let band = CGRect(x: rect.midX - width / 2, y: y1, width: width, height: y0 - y1)
+                    var slice = face
+                    slice.clip(to: Path(band), style: FillStyle(antialiased: false))
+                    slice.draw(image, in: CGRect(x: band.minX, y: y1 - (1 - top) * band.height * 8,
+                                                 width: width, height: band.height * 8))
+                }
+            }
+        }
+    }
+}
+
 private struct SyncedLyricsPairView: View {
     let song: DemoSong
     let palette: PlayerImmersivePalette
@@ -11370,13 +11648,17 @@ private struct SyncedLyricsPairView: View {
     var verticalOffset: CGFloat = -60
     var containerHeight: CGFloat? = nil
     var contentAlignment: Alignment = .bottomLeading
-    var maximumLineCount: Int? = nil
-    var minimumTextScale: CGFloat = 1
 
     @Environment(\.collectLyricSnow) private var collectSnow
+    @Environment(\.globeLyricCollision) private var globeCollision
     @State private var snowMask: LyricSnowMask?
     @State private var lines: [SyncedLyricLine] = []
-    @State private var displayedLine = ""
+    @AppStorage("playbackLyricStyle") private var lyricStyle = PlaybackLyricStyle.stickers
+    @State private var lyricClock: TimeInterval = 0
+    @State private var currentIndex = 0
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var displayedLine: String { lines.indices.contains(currentIndex) ? lines[currentIndex].text : "" }
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.playerVisualsActive) private var visualsActive
 
@@ -11387,78 +11669,94 @@ private struct SyncedLyricsPairView: View {
             trackName: song.title,
             artistName: song.artist,
             albumName: song.mediaItem?.albumTitle,
-            duration: song.mediaItem?.playbackDuration
+            duration: song.mediaItem?.playbackDuration,
+            storeID: song.storeID ?? song.mediaItem?.safePlaybackStoreID
         )
     }
 
     var body: some View {
         ZStack(alignment: contentAlignment) {
             if lines.isEmpty == false {
-                lyricText
+                paperLine(displayedLine, animate: !reduceMotion)
+                    .background { snowSurface }
+                    .id("\(song.id)-\(currentIndex)")
+                    .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                            removal: .move(edge: .top).combined(with: .opacity)))
                     .foregroundStyle(palette.primaryText)
-                    .background {
-                        if collectSnow && !displayedLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            GeometryReader { proxy in
-                                let key = LyricSnowMask.Key(song: song.id, text: displayedLine, size: proxy.size)
-                                Color.clear.task(id: key) {
-                                    snowMask = LyricSnowMask(key: key, text: lyricText)
-                                }
-                                .preference(key: LyricSnowPreference.self, value: snowMask.flatMap {
-                                    $0.key == key ? LyricSnowSurface(mask: $0, frame: proxy.frame(in: .named("playback-snow-card"))) : nil
-                                })
-                            }
-                        }
-                    }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel(String(localized: "Synced lyrics"))
+                    .accessibilityLabel(Text(verbatim: displayedLine))
             }
         }
         .frame(
             maxWidth: .infinity,
-            minHeight: containerHeight ?? 90 * fontScale,
-            maxHeight: containerHeight ?? 90 * fontScale,
+            minHeight: containerHeight ?? 190 * fontScale,
+            maxHeight: containerHeight ?? 190 * fontScale,
             alignment: contentAlignment
         )
+        .clipped()
         .offset(y: verticalOffset)
         .task(id: query) {
             lines = []
-            displayedLine = ""
-            if let embedded = song.lyricsText {
-                let parsed = LRCLIBLRCParser.parse(embedded)
-                if parsed.isEmpty == false {
-                    lines = parsed
-                    return
-                }
-            }
-
+            lyricClock = 0
+            currentIndex = 0
+            let embedded = song.lyricsText.map(LRCLIBLRCParser.parse) ?? []
+            lines = embedded
+            if embedded.contains(where: \.hasInlineTiming) { return }
             let fetched = await LRCLIBLyricsService.shared.lyrics(for: query)
-            guard Task.isCancelled == false else { return }
-            lines = fetched ?? []
+            guard !Task.isCancelled, let fetched else { return }
+            if embedded.isEmpty || fetched.contains(where: \.hasInlineTiming) { lines = fetched }
         }
         .task(id: PlayerVisualRefreshID(songID: song.id, active: shouldRefresh)) {
             guard shouldRefresh else { return }
             while !Task.isCancelled {
                 refreshDisplayedLine()
-                do { try await Task.sleep(for: .milliseconds(500)) }
+                do { try await Task.sleep(for: .milliseconds(lines.indices.contains(currentIndex) && !lines[currentIndex].glyphTimes.isEmpty ? 40 : 150)) }
                 catch { return }
             }
         }
         .onChange(of: lines) { _, _ in refreshDisplayedLine() }
     }
 
-    private var lyricText: some View {
-        Text(displayedLine)
-            .font(lyricFont(size: 36 * fontScale, text: displayedLine))
-            .lineLimit(maximumLineCount)
-            .minimumScaleFactor(minimumTextScale)
-            .allowsTightening(true)
-            .fixedSize(horizontal: false, vertical: maximumLineCount == nil)
+    @ViewBuilder private var snowSurface: some View {
+        if collectSnow && !displayedLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            GeometryReader { proxy in
+                let times = lines.indices.contains(currentIndex) ? lines[currentIndex].glyphTimes : []
+                let visible = lyricStyle == .stickers ? times.prefix { $0 <= lyricClock }.count : times.count
+                let key = LyricSnowMask.Key(song: song.id, text: displayedLine, size: proxy.size, stickers: lyricStyle == .stickers, visible: visible)
+                Color.clear.task(id: key) {
+                    snowMask = LyricSnowMask(key: key, text: paperLine(displayedLine, time: lyricClock))
+                }
+                .preference(key: LyricSnowPreference.self, value: snowMask.flatMap {
+                    ($0.key.song == key.song && $0.key.text == key.text && $0.key.size == key.size && $0.key.stickers == key.stickers && $0.key.visible <= key.visible) ? LyricSnowSurface(mask: $0, frame: proxy.frame(in: .named("playback-snow-card"))) : nil
+                })
+            }
+        }
     }
 
+    @ViewBuilder private func paperLine(_ text: String, animate: Bool = false, time: TimeInterval? = nil) -> some View {
+        if lyricStyle == .standard {
+            Text(verbatim: text)
+                .font(lyricFont(size: 29 * fontScale, text: text))
+                .frame(maxWidth: 265 * fontScale, alignment: .leading)
+        } else {
+            PaperLyricSentence(text: text, size: 29 * fontScale, scale: displayScale, animate: animate, centered: containerHeight != nil,
+                              glyphTimes: lines.indices.contains(currentIndex) ? lines[currentIndex].glyphTimes : [],
+                              playbackTime: time ?? lyricClock)
+                .frame(maxWidth: 265 * fontScale, alignment: .leading)
+                .accessibilityLabel(Text(verbatim: text))
+        }
+    }
+
+    // Compensate for the lyric polling interval and the first frame of the flip.
+    private static let lyricPresentationLead: TimeInterval = 0.04
+
     private func refreshDisplayedLine() {
-        let text = visiblePair(at: playbackTimeForSong()).current
-        if displayedLine != text { displayedLine = text }
+        let time = playbackTimeForSong() + Self.lyricPresentationLead
+        let index = lineIndex(at: time)
+        if lines.indices.contains(index), !lines[index].glyphTimes.isEmpty { lyricClock = time }
+        guard index != currentIndex else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.34)) { currentIndex = index }
     }
 
     private func playbackTimeForSong() -> TimeInterval {
@@ -11488,12 +11786,12 @@ private struct SyncedLyricsPairView: View {
             normalized(song.artist) == normalized(item.artist ?? "")
     }
 
-    private func visiblePair(at playbackTime: TimeInterval) -> (current: String, next: String) {
-        guard lines.isEmpty == false else { return ("", "") }
+    private func lineIndex(at playbackTime: TimeInterval) -> Int {
+        guard lines.isEmpty == false else { return 0 }
 
         var lowerBound = 0
         var upperBound = lines.count
-        let adjustedTime = playbackTime + 0.12
+        let adjustedTime = playbackTime
         while lowerBound < upperBound {
             let middle = (lowerBound + upperBound) / 2
             if lines[middle].timestamp <= adjustedTime {
@@ -11503,10 +11801,7 @@ private struct SyncedLyricsPairView: View {
             }
         }
 
-        let currentIndex = max(0, lowerBound - 1)
-        let nextIndex = min(currentIndex + 1, lines.count - 1)
-        let nextText = nextIndex == currentIndex ? " " : lines[nextIndex].text
-        return (lines[currentIndex].text, nextText)
+        return max(0, lowerBound - 1)
     }
 
     private func normalized(_ value: String) -> String {

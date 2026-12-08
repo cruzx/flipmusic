@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum PlaybackSnowStyle: String { case globe, falling }
+enum PlaybackSnowStyle: String { case globe, falling, off }
 
 enum SnowObstacle: Hashable { case play, close, share, artwork, progress }
 
@@ -53,7 +53,7 @@ final class PlaybackSnowGlobe {
     private var turbulence = 0.0
     private var lastTime: Double?
 
-    func draw(in context: GraphicsContext, size: CGSize, time: Double, packets: [Float], shake: SIMD2<Double>, rotation: SIMD3<Double>, animate: Bool, obstacles: [SnowObstacle: CGRect]) {
+    func draw(in context: GraphicsContext, size: CGSize, time: Double, packets: [Float], shake: SIMD2<Double>, rotation: SIMD3<Double>, animate: Bool, obstacles: [SnowObstacle: CGRect], lyricSurface: LyricSnowSurface?) {
         guard size.width > 0, size.height > 0 else { return }
         let dt = animate ? min(0.07, max(0, time - (lastTime ?? time))) : 0
         lastTime = time
@@ -106,6 +106,7 @@ final class PlaybackSnowGlobe {
                 let lidFade = min(1, max(0, (g.y - 0.12) / 0.28))
                 g.vy += (Self.gravity + 0.06*g.depth - 0.72*g.vy - localStir*(1.65 + 2.2*g.depth)*circulation + verticalStir*lidFade)*h
                 g.vy = max(-1.45, g.vy)
+                let previous = SIMD2(g.x * size.width, g.y * size.height)
                 g.x += g.vx*h/aspect
                 g.y += g.vy*h
                 var point = SIMD2(g.x*size.width, g.y*size.height)
@@ -113,6 +114,7 @@ final class PlaybackSnowGlobe {
                 for (kind, frame) in obstacles {
                     Self.bounce(kind, frame: frame, radius: r, point: &point, velocity: &velocity)
                 }
+                lyricSurface?.bounce(from: previous, radius: r, point: &point, velocity: &velocity)
                 g.x = point.x/size.width
                 g.y = point.y/size.height
                 g.vx = velocity.x
@@ -136,6 +138,18 @@ final class PlaybackSnowGlobe {
 
     private var fallingY: [Double] = []
     private var deposited: [Int: Double] = [:]
+    private struct LandedCrystal {
+        let offset: CGPoint
+        let angle: Double
+    }
+    private struct DroppedCrystal {
+        let origin: CGPoint
+        let angle: Double
+        let began: Double
+        let push: Double
+    }
+    private var landed: [Int: LandedCrystal] = [:]
+    private var dropped: [Int: DroppedCrystal] = [:]
     private var previousSurface: LyricSnowSurface?
     private var shakeArmed = true
     private struct ReleasedSnow {
@@ -157,7 +171,20 @@ final class PlaybackSnowGlobe {
         let shaken = animate && shakeArmed && acceleration > 0.60
         if shaken { shakeArmed = false }
         releasedSnow.removeAll { snowfallTime - $0.began >= 0.95 }
-        if previousSurface?.mask !== surface?.mask || shaken {
+        let prior = previousSurface?.mask.key
+        let next = surface?.mask.key
+        let changedLine = prior?.text != next?.text || prior?.song != next?.song || prior?.size != next?.size
+            || (next?.visible ?? 0) < (prior?.visible ?? 0)
+        if changedLine || shaken {
+            if let frame = previousSurface?.frame {
+                for (index, crystal) in landed {
+                    dropped[index] = DroppedCrystal(origin: CGPoint(x: frame.minX + crystal.offset.x,
+                                                                    y: frame.minY + crystal.offset.y),
+                                                    angle: crystal.angle, began: snowfallTime,
+                                                    push: shaken ? min(90, max(-90, shake.x * 72)) : 0)
+                }
+            }
+            landed.removeAll(keepingCapacity: true)
             if let previousSurface, !deposited.isEmpty, animate {
                 releasedSnow.append(ReleasedSnow(began: snowfallTime, surface: previousSurface,
                                                  caps: deposited, push: shaken ? min(90, max(-90, shake.x * 72)) : 0))
@@ -167,21 +194,40 @@ final class PlaybackSnowGlobe {
         previousSurface = surface
         if fallingY.isEmpty { fallingY = grains.map { $0.seed / (2 * .pi) } }
         for (index, grain) in grains.enumerated() {
-            let radius = index.isMultiple(of: 2) ? 1.5 + grain.depth : 2.8 + 3.0 * grain.depth
+            let isLargeCrystal = index % 12 == 5
+            let radius = isLargeCrystal ? 9 + 4 * grain.depth
+                : (index.isMultiple(of: 2) ? 1.5 + grain.depth : 2.8 + 3.0 * grain.depth)
             let oldY = fallingY[index] * size.height
             var y = oldY + dt * (22 + 40 * grain.depth)
-            let x = (Double(index) * 0.61803398875).truncatingRemainder(dividingBy: 1) * size.width
+            var x = (Double(index) * 0.61803398875).truncatingRemainder(dividingBy: 1) * size.width
                 + sin(snowfallTime * 0.65 + grain.seed) * (4 + 10 * grain.depth)
-            if dt > 0, let surface,
+            var angle = grain.seed + snowfallTime * (0.12 + grain.depth * 0.2)
+            if let crystal = dropped[index] {
+                let age = snowfallTime - crystal.began
+                x = crystal.origin.x + crystal.push * age
+                y = crystal.origin.y + 240 * age * age
+                angle = crystal.angle + age * sin(grain.seed)
+                if y > size.height + radius { dropped[index] = nil }
+            } else if let crystal = landed[index], let surface {
+                x = surface.frame.minX + crystal.offset.x
+                y = surface.frame.minY + crystal.offset.y
+                angle = crystal.angle
+            } else if dt > 0, let surface,
                let hit = surface.contact(x: x, from: oldY + radius, to: y + radius) {
-                deposited[hit, default: 0] = min(3.4, (deposited[hit] ?? 0) + radius * 0.55)
-                y = -radius
+                if isLargeCrystal {
+                    y = surface.frame.minY + Double(hit / surface.mask.width) - radius
+                    landed[index] = LandedCrystal(offset: CGPoint(x: x - surface.frame.minX, y: y - surface.frame.minY),
+                                                  angle: angle)
+                } else {
+                    deposited[hit, default: 0] = min(3.4, (deposited[hit] ?? 0) + radius * 0.55)
+                    y = -radius
+                }
             }
             if y > size.height + radius { y = -radius }
             fallingY[index] = y / size.height
             var layer = context
             layer.translateBy(x: x, y: y)
-            layer.rotate(by: .radians(grain.seed + snowfallTime * (0.12 + grain.depth * 0.2)))
+            layer.rotate(by: .radians(angle))
             layer.scaleBy(x: radius, y: radius)
             layer.fill(Self.silhouettes[index.isMultiple(of: 2) ? 0 : 4],
                        with: .color(.white.opacity(0.4 + 0.5 * grain.depth)))
@@ -247,7 +293,13 @@ final class PlaybackSnowGlobe {
 
 private struct CollectLyricSnowKey: EnvironmentKey { static let defaultValue = false }
 
+private struct GlobeLyricCollisionKey: EnvironmentKey { static let defaultValue = false }
+
 extension EnvironmentValues {
+    var globeLyricCollision: Bool {
+        get { self[GlobeLyricCollisionKey.self] }
+        set { self[GlobeLyricCollisionKey.self] = newValue }
+    }
     var collectLyricSnow: Bool {
         get { self[CollectLyricSnowKey.self] }
         set { self[CollectLyricSnowKey.self] = newValue }
@@ -259,6 +311,8 @@ final class LyricSnowMask {
         let song: Int
         let text: String
         let size: CGSize
+        let stickers: Bool
+        let visible: Int
     }
     let key: Key
     let width: Int
@@ -291,6 +345,29 @@ struct LyricSnowSurface: Equatable {
     let mask: LyricSnowMask
     let frame: CGRect
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.mask === rhs.mask && lhs.frame == rhs.frame }
+
+    private static let probes: [SIMD2<Double>] = (0..<12).map {
+        let angle = Double($0) * .pi / 6
+        return SIMD2(cos(angle), sin(angle))
+    }
+
+    func bounce(from previous: SIMD2<Double>, radius: Double, point: inout SIMD2<Double>,
+                velocity: inout SIMD2<Double>) {
+        guard frame.insetBy(dx: -radius, dy: -radius).contains(CGPoint(x: point.x, y: point.y)) else { return }
+        func occupied(_ position: SIMD2<Double>) -> Bool {
+            let x = Int(floor(position.x - frame.minX)), y = Int(floor(position.y - frame.minY))
+            return x >= 0 && x < mask.width && y >= 0 && y < mask.height && mask.pixels[y * mask.width + x] >= 96
+        }
+        var outward = SIMD2<Double>.zero
+        for probe in Self.probes where occupied(point + probe * radius) { outward -= probe }
+        let length = hypot(outward.x, outward.y)
+        guard length > 0.1 else { return }
+        let normal = outward / length
+        let incoming = velocity.x * normal.x + velocity.y * normal.y
+        guard incoming < 0 else { return }
+        point = previous + normal * 0.35
+        velocity -= normal * (1.65 * incoming)
+    }
 
     func contact(x: Double, from: Double, to: Double) -> Int? {
         guard x >= frame.minX, x < frame.maxX, to >= frame.minY, from <= frame.maxY else { return nil }

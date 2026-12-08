@@ -3,6 +3,8 @@ import Foundation
 nonisolated struct SyncedLyricLine: Identifiable, Equatable, Sendable {
     let timestamp: TimeInterval
     let text: String
+    var glyphTimes: [TimeInterval] = []
+    var hasInlineTiming = false
 
     var id: String {
         "\(timestamp)-\(text)"
@@ -10,12 +12,14 @@ nonisolated struct SyncedLyricLine: Identifiable, Equatable, Sendable {
 }
 
 nonisolated struct LRCLIBLyricsQuery: Hashable, Sendable {
+    let storeID: String?
     let trackName: String
     let artistName: String
     let albumName: String?
     let duration: Int?
 
-    init(trackName: String, artistName: String, albumName: String?, duration: TimeInterval?) {
+    init(trackName: String, artistName: String, albumName: String?, duration: TimeInterval?, storeID: String? = nil) {
+        self.storeID = storeID
         self.trackName = trackName.trimmingCharacters(in: .whitespacesAndNewlines)
         self.artistName = artistName.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -75,10 +79,32 @@ actor LRCLIBLyricsService {
     }
 
     private static func fetch(query: LRCLIBLyricsQuery) async -> [SyncedLyricLine]? {
+        if let id = query.storeID, id != "0", !id.isEmpty,
+           id.utf8.allSatisfy({ (48...57).contains($0) }),
+           let url = URL(string: "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/am-lyrics/\(id).eslrc") {
+            let request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 4)
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               let source = String(data: data, encoding: .utf8) {
+                let lines = LRCLIBLRCParser.parse(source)
+                if lines.contains(where: \.hasInlineTiming) { return lines }
+            }
+        }
         if let detailedResult = await fetch(query: query, includeDetails: true) {
             return detailedResult
         }
 
+        // Some catalogs repeat the same contributor in two title suffixes.
+        // Remove the duplicate credit only when both name the same artist.
+        let normalizedTitle = query.trackName.replacingOccurrences(
+            of: #"(?i)(\((?:duet with|with|feat\.?)\s+([^()]+)\))\s*\[(?:duet with|with|feat\.?)\s+\2\]$"#,
+            with: "$1", options: .regularExpression)
+        if normalizedTitle != query.trackName {
+            let alternate = LRCLIBLyricsQuery(trackName: normalizedTitle, artistName: query.artistName,
+                                              albumName: query.albumName, duration: query.duration.map(Double.init))
+            if let lines = await fetch(query: alternate, includeDetails: true) { return lines }
+            if let lines = await fetch(query: alternate, includeDetails: false) { return lines }
+        }
         if query.albumName != nil || query.duration != nil,
            let basicResult = await fetch(query: query, includeDetails: false) {
             return basicResult
@@ -172,6 +198,31 @@ actor LRCLIBLyricsService {
 nonisolated enum LRCLIBLRCParser {
     private static let timestampPattern = #"\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]"#
 
+    private static let inlineTime = try! NSRegularExpression(pattern: #"<(\d{1,3}):(\d{2}(?:\.\d{1,3})?)>"#)
+
+    private static func timedLine(_ raw: String, start: Double) -> SyncedLyricLine {
+        let ns = raw as NSString
+        let matches = inlineTime.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return SyncedLyricLine(timestamp: start, text: raw) }
+        var text = ""
+        var times: [Double] = []
+        var cursor = 0
+        var time = start
+        func append(until end: Int) {
+            let segment = ns.substring(with: NSRange(location: cursor, length: end - cursor))
+            text += segment
+            times.append(contentsOf: segment.filter { !$0.isWhitespace }.map { _ in time })
+        }
+        for match in matches {
+            append(until: match.range.location)
+            time = max(time, (Double(ns.substring(with: match.range(at: 1))) ?? 0) * 60
+                       + (Double(ns.substring(with: match.range(at: 2))) ?? 0))
+            cursor = NSMaxRange(match.range)
+        }
+        append(until: ns.length)
+        return SyncedLyricLine(timestamp: start, text: text, glyphTimes: times, hasInlineTiming: Set(times).count > 1)
+    }
+
     static func parse(_ source: String) -> [SyncedLyricLine] {
         guard let expression = try? NSRegularExpression(pattern: timestampPattern) else {
             return []
@@ -182,6 +233,19 @@ nonisolated enum LRCLIBLRCParser {
             let range = NSRange(rawLine.startIndex..., in: rawLine)
             let matches = expression.matches(in: rawLine, range: range)
             guard matches.isEmpty == false else { continue }
+
+            // In ESLRC the first cue starts the first syllable. Subsequent
+            // bracketed cues start the next syllable or mark the line ending.
+            if matches.count > 1, let first = matches.first,
+               NSMaxRange(first.range) < matches[1].range.location {
+                let ns = rawLine as NSString
+                let body = ns.substring(from: NSMaxRange(first.range))
+                let inline = expression.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: (body as NSString).length), withTemplate: "<$1:$2>")
+                let start = (Double(ns.substring(with: first.range(at: 1))) ?? 0) * 60 + (Double(ns.substring(with: first.range(at: 2))) ?? 0)
+                let line = timedLine(inline, start: start)
+                if !line.text.isEmpty { parsed.append(line) }
+                continue
+            }
 
             let lyricStart = matches.compactMap { Range($0.range, in: rawLine)?.upperBound }.max()
             guard let lyricStart else { continue }
@@ -196,15 +260,12 @@ nonisolated enum LRCLIBLRCParser {
                     continue
                 }
                 parsed.append(
-                    SyncedLyricLine(
-                        timestamp: minutes * 60 + seconds,
-                        text: text
-                    )
+                    timedLine(text, start: minutes * 60 + seconds)
                 )
             }
         }
 
-        return parsed
+        var ordered: [SyncedLyricLine] = parsed
             .sorted { lhs, rhs in
                 if lhs.timestamp == rhs.timestamp {
                     return lhs.text < rhs.text
@@ -217,5 +278,17 @@ nonisolated enum LRCLIBLRCParser {
                 }
                 result.append(line)
             }
+        for index in ordered.indices {
+            let line = ordered[index]
+            let count = line.text.filter { !$0.isWhitespace }.count
+            guard count > 0, line.glyphTimes.isEmpty ||
+                    (count > 1 && line.glyphTimes.first == line.glyphTimes.last) else { continue }
+            let start = line.glyphTimes.first ?? line.timestamp
+            let nextStart = ordered.indices.contains(index + 1) ? ordered[index + 1].timestamp : nil
+            let naturalDuration = min(9, max(2.4, Double(count) * 0.25))
+            let duration = min(naturalDuration, max(0, (nextStart ?? (start + naturalDuration)) - start))
+            ordered[index].glyphTimes = (0..<count).map { start + duration * Double($0) / Double(count) }
+        }
+        return ordered
     }
 }
