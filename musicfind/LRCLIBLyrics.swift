@@ -38,6 +38,7 @@ actor LRCLIBLyricsService {
     static let shared = LRCLIBLyricsService()
 
     private struct Response: Decodable {
+        let duration: Double?
         let instrumental: Bool
         let syncedLyrics: String?
     }
@@ -148,7 +149,8 @@ actor LRCLIBLyricsService {
                 return nil
             }
             let payload = try JSONDecoder().decode(Response.self, from: data)
-            guard payload.instrumental == false,
+            guard query.duration.map({ abs((payload.duration ?? Double($0)) - Double($0)) <= 3 }) ?? true,
+                  payload.instrumental == false,
                   let syncedLyrics = payload.syncedLyrics else {
                 return nil
             }
@@ -183,7 +185,8 @@ actor LRCLIBLyricsService {
             guard let httpResponse = response as? HTTPURLResponse,
                   (200..<300).contains(httpResponse.statusCode) else { return nil }
             let matches = try JSONDecoder().decode([Response].self, from: data)
-            for match in matches where match.instrumental == false {
+            for match in matches where !match.instrumental {
+                if let expected = query.duration, let actual = match.duration, abs(actual - Double(expected)) > 3 { continue }
                 guard let syncedLyrics = match.syncedLyrics else { continue }
                 let lines = LRCLIBLRCParser.parse(syncedLyrics)
                 if lines.isEmpty == false { return lines }
@@ -228,6 +231,10 @@ nonisolated enum LRCLIBLRCParser {
             return []
         }
 
+        let offsetTag = source.range(of: #"(?i)\[offset:\s*[+-]?\d+\s*\]"#, options: .regularExpression)
+        let milliseconds = offsetTag.flatMap { source[$0].range(of: #"[+-]?\d+"#, options: .regularExpression) }
+            .flatMap { Double(source[$0]) } ?? 0
+        let offset = milliseconds / 1000
         var parsed: [SyncedLyricLine] = []
         for rawLine in source.components(separatedBy: .newlines) {
             let range = NSRange(rawLine.startIndex..., in: rawLine)
@@ -265,6 +272,13 @@ nonisolated enum LRCLIBLRCParser {
             }
         }
 
+        if offset != 0 {
+            parsed = parsed.map { line in
+                SyncedLyricLine(timestamp: line.timestamp - offset, text: line.text,
+                                glyphTimes: line.glyphTimes.map { $0 - offset },
+                                hasInlineTiming: line.hasInlineTiming)
+            }
+        }
         var ordered: [SyncedLyricLine] = parsed
             .sorted { lhs, rhs in
                 if lhs.timestamp == rhs.timestamp {
@@ -278,17 +292,68 @@ nonisolated enum LRCLIBLRCParser {
                 }
                 result.append(line)
             }
+        // Estimate pace from this recording's line intervals. A long instrumental
+        // break should not stretch the last few words across the entire break.
+        let weights = ordered.map { onsetWeights($0.text) }
+        let units = weights.map { $0.reduce(0, +) }
+        let rates = ordered.indices.dropLast().compactMap { index -> Double? in
+            guard units[index] >= 2 else { return nil }
+            let rate = (ordered[index + 1].timestamp - ordered[index].timestamp) / units[index]
+            return (0.08...1.2).contains(rate) ? rate : nil
+        }.sorted()
+        let pace = rates.isEmpty ? 0.33 : rates[rates.count / 2]
         for index in ordered.indices {
             let line = ordered[index]
             let count = line.text.filter { !$0.isWhitespace }.count
-            guard count > 0, line.glyphTimes.isEmpty ||
-                    (count > 1 && line.glyphTimes.first == line.glyphTimes.last) else { continue }
+            guard count > 0, line.glyphTimes.isEmpty else { continue }
             let start = line.glyphTimes.first ?? line.timestamp
             let nextStart = ordered.indices.contains(index + 1) ? ordered[index + 1].timestamp : nil
-            let naturalDuration = min(9, max(2.4, Double(count) * 0.25))
-            let duration = min(naturalDuration, max(0, (nextStart ?? (start + naturalDuration)) - start))
-            ordered[index].glyphTimes = (0..<count).map { start + duration * Double($0) / Double(count) }
+            let nearbyRates = (max(0, index - 2)..<min(ordered.count - 1, index + 3)).compactMap { neighbor -> Double? in
+                guard neighbor != index, units[neighbor] >= 2 else { return nil }
+                let rate = (ordered[neighbor + 1].timestamp - ordered[neighbor].timestamp) / units[neighbor]
+                return (0.08...1.2).contains(rate) ? rate : nil
+            }.sorted()
+            let localPace = nearbyRates.count >= 2 ? nearbyRates[nearbyRates.count / 2] : pace
+            let naturalDuration = max(0.4, units[index] * localPace)
+            let interval = max(0, (nextStart ?? (start + naturalDuration)) - start)
+            let duration = min(interval, naturalDuration * 1.45)
+            var offset = 0.0
+            ordered[index].glyphTimes = weights[index].map { weight in
+                defer { offset += weight }
+                return start + duration * offset / max(1, units[index])
+            }
         }
         return ordered
     }
+    // One entry per visible character. English words share an onset, and
+    // approximate syllables determine the distance to the following word.
+    private static func onsetWeights(_ text: String) -> [Double] {
+        var weights: [Double] = []
+        var word = ""
+        func flush() {
+            guard !word.isEmpty else { return }
+            var spelling = word.lowercased().folding(options: .diacriticInsensitive, locale: nil)
+            if spelling.count > 3 && spelling.hasSuffix("e") && !spelling.hasSuffix("le") { spelling.removeLast() }
+            var previousVowel = false, syllables = 0
+            for letter in spelling {
+                let vowel = "aeiouy".contains(letter)
+                if vowel && !previousVowel { syllables += 1 }
+                previousVowel = vowel
+            }
+            weights.append(contentsOf: repeatElement(0, count: word.count - 1))
+            weights.append(Double(max(1, syllables)))
+            word = ""
+        }
+        for ch in text {
+            if ch.isASCII && ch.isLetter || (!word.isEmpty && (ch == "'" || ch == "’")) {
+                word.append(ch)
+            } else {
+                flush()
+                if !ch.isWhitespace { weights.append(ch.isPunctuation ? 0.12 : 1) }
+            }
+        }
+        flush()
+        return weights
+    }
+
 }

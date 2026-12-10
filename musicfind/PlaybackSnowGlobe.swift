@@ -311,7 +311,7 @@ final class LyricSnowMask {
         let song: Int
         let text: String
         let size: CGSize
-        let stickers: Bool
+        let style: String
         let visible: Int
     }
     let key: Key

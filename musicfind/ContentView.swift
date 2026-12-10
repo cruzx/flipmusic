@@ -8214,7 +8214,7 @@ private extension View {
     }
 }
 
-private enum PlaybackLyricStyle: String { case stickers, standard }
+private enum PlaybackLyricStyle: String { case stickers, standard, pixel, colorTags, glassType }
 
 private struct PlaybackEffectsSheet: View {
     @Binding var snowStyle: PlaybackSnowStyle
@@ -8223,6 +8223,7 @@ private struct PlaybackEffectsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let tint: Color
+    let lyricTint: Color
     let songTitle: String
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -8241,8 +8242,9 @@ private struct PlaybackEffectsSheet: View {
                 }
                 .accessibilityLabel(Text("Done"))
             }
-            HStack(spacing: 9) {
-                if lyricsTab {
+            if lyricsTab {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 9) {
                     card("Stickers", selected: lyricStyle == .stickers, action: { lyricStyle = .stickers }) {
                         HStack(spacing: 0) {
                             ForEach(Array(sample.enumerated()), id: \.offset) { index, character in
@@ -8254,12 +8256,31 @@ private struct PlaybackEffectsSheet: View {
                         .shadow(color: .black.opacity(0.4), radius: 2, y: 3)
                         .padding(.horizontal, 12)
                     }
+                    card("Pixel Reveal", selected: lyricStyle == .pixel, action: { lyricStyle = .pixel }) {
+                        Text(verbatim: sample)
+                            .font(.custom("HelveticaNeue-Light", fixedSize: 20))
+                            .foregroundStyle(.white)
+                            .modifier(PixelReveal(age: 0.36, motion: true, tint: lyricTint))
+                            .padding(.horizontal, 8)
+                    }
+                    card("Color Tags", selected: lyricStyle == .colorTags, action: { lyricStyle = .colorTags }) {
+                        Text(verbatim: sample).font(.custom("Georgia-Italic", fixedSize: 19))
+                            .foregroundStyle(.white).padding(4).background(Color.indigo)
+                    }
+                    card("Glass Type", selected: lyricStyle == .glassType, action: { lyricStyle = .glassType }) {
+                        Text(verbatim: sample).font(.custom("AvenirNext-Bold", fixedSize: 21))
+                            .glassGlyphs(phase: 0.55, variant: 2, fontSize: 21, coverTint: tint)
+                            .padding(6)
+                    }
                     card("Default", selected: lyricStyle == .standard, action: { lyricStyle = .standard }) {
                         Text(verbatim: sample).font(.system(size: 27, weight: .bold, design: .rounded))
                             .foregroundStyle(.linearGradient(colors: [.white, .white.opacity(0.74)], startPoint: .top, endPoint: .bottom))
                             .padding(.horizontal, 10)
                     }
-                } else {
+                    }
+                }.scrollIndicators(.hidden)
+            } else {
+                HStack(spacing: 9) {
                     card("Snow Globe", selected: snowStyle == .globe, action: { snowStyle = .globe }) {
                         snowPreview(globe: true)
                     }
@@ -8611,7 +8632,7 @@ private struct FluidPlayerOverlay: View {
             spatialMotion.updateThermalState(ProcessInfo.processInfo.thermalState)
         }
         .sheet(isPresented: $showsSnowOptions) {
-            PlaybackEffectsSheet(snowStyle: $snowStyle, tint: currentSong.magicColor, songTitle: currentSong.title)
+            PlaybackEffectsSheet(snowStyle: $snowStyle, tint: currentSong.magicColor, lyricTint: palette.primaryText, songTitle: currentSong.title)
                 .presentationDetents([.height(244), .large])
                 .presentationDragIndicator(.visible)
         }
@@ -11553,7 +11574,7 @@ private struct PaperLyricSentence: View {
         return revealTimes
     }
 
-    private static func words(in text: String) -> [(text: String, start: Int, spaceBefore: Bool)] {
+    fileprivate static func words(in text: String) -> [(text: String, start: Int, spaceBefore: Bool)] {
         let tokenizer = NLTokenizer(unit: .word)
         tokenizer.string = text
         let starts = Set(tokenizer.tokens(for: text.startIndex..<text.endIndex).map(\.lowerBound))
@@ -11568,6 +11589,323 @@ private struct PaperLyricSentence: View {
                 result[result.count - 1].text.append(character)
             }
             space = false
+        }
+        return result
+    }
+}
+
+private struct PixelReveal: ViewModifier {
+    let age: Double
+    let motion: Bool
+    let tint: Color
+    var revealDuration: Double = 0.64
+    var echo: Double = -1
+
+    func body(content: Content) -> some View {
+        let shaderAge = min(0.64, max(0, age * 0.64 / revealDuration))
+        let echoActive = age >= revealDuration && echo >= 0 && echo < 0.47
+        content.layerEffect(ShaderLibrary.lyricPixelReveal(.float(Float(shaderAge)), .color(tint),
+                                                          .float(echoActive ? Float(echo) : -1), .boundingRect),
+                            maxSampleOffset: CGSize(width: 12, height: 6),
+                            isEnabled: motion && age >= 0 && (age < revealDuration || echoActive))
+            .opacity(age < 0 ? 0 : 1)
+    }
+}
+
+private extension View {
+    func glassGlyphs(phase: Double, variant: Int, fontSize: CGFloat, coverTint: Color) -> some View {
+        padding(.vertical, fontSize * 0.72)
+            .visualEffect { content, proxy in
+                content.layerEffect(ShaderLibrary.glassLyric(
+                    .float2(proxy.size), .float(Float(phase)), .float(Float(variant)),
+                    .float(Float(fontSize)), .image(Image("GlassMotionField")), .color(coverTint)
+                ), maxSampleOffset: proxy.size, isEnabled: phase < 1)
+            }
+    }
+}
+
+private struct GlassLyricRow {
+    let text: String
+    let glyph: Int
+
+    static func wrap(_ text: String, width: CGFloat, size: CGFloat) -> [Self] {
+        let font = UIFont(name: "AvenirNext-Bold", size: size) ?? .boldSystemFont(ofSize: size)
+        let attributed = NSAttributedString(string: text, attributes: [.font: font, .kern: -size * 0.045])
+        let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+        let string = text as NSString
+        var rows: [Self] = []
+        var offset = 0
+        var glyph = 0
+        while offset < string.length {
+            let count = CTTypesetterSuggestLineBreak(typesetter, offset, width)
+            let length = count > 0 ? count : string.rangeOfComposedCharacterSequence(at: offset).length
+            let fragment = string.substring(with: NSRange(location: offset, length: length))
+            let visible = fragment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !visible.isEmpty { rows.append(Self(text: visible, glyph: glyph)) }
+            glyph += fragment.filter { !$0.isWhitespace }.count
+            offset += length
+        }
+        return rows
+    }
+}
+
+private struct LyricColorTags: View {
+    let text: String
+    let times: [TimeInterval]
+    let clock: TimeInterval
+    let lineIndex: Int
+    let lineStart: TimeInterval
+    let animated: Bool
+
+    private static let colors: [Color] = [
+        Color(red: 0.16, green: 0.17, blue: 0.92), .red, Color(red: 0, green: 0.69, blue: 0.28), Color(red: 0.94, green: 0, blue: 0.70), Color(red: 1, green: 0.36, blue: 0), .black
+    ]
+
+    private static let motionFrames: [(body: Image, marker: Image)] = {
+        guard let sheet = UIImage(named: "LyricTagMotion")?.cgImage else { return [] }
+        return (0..<99).compactMap { index in
+            let x = (index % 8) * 192, y = (index / 8) * 112
+            guard let body = sheet.cropping(to: CGRect(x: x, y: y, width: 160, height: 112)),
+                  let marker = sheet.cropping(to: CGRect(x: x + 160, y: y + 40, width: 32, height: 32)) else { return nil }
+            return (Image(decorative: body, scale: 1).renderingMode(.template),
+                    Image(decorative: marker, scale: 1).renderingMode(.template))
+        }
+    }()
+
+    private struct Tile {
+        let text: String
+        let rect: CGRect
+        let glyph: Int
+    }
+
+    private func tiles(for line: String, width: CGFloat) -> [Tile] {
+        let font = UIFont(name: "HelveticaNeue-Light", size: 35) ?? .systemFont(ofSize: 35)
+        var pieces: [(String, CGFloat)] = []
+        for word in PaperLyricSentence.words(in: line) {
+            let hasCJK = word.text.range(of: #"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]"#, options: .regularExpression) != nil
+            let units = hasCJK ? word.text.map(String.init) : [word.text]
+            for unit in units {
+                let measured = (unit as NSString).size(withAttributes: [.font: font]).width
+                pieces.append((unit, ceil(measured) + (hasCJK ? 3 : 7)))
+            }
+        }
+        var result: [Tile] = []
+        var glyph = 0
+        var x: CGFloat = 4
+        var y: CGFloat = 48
+        for (unit, natural) in pieces {
+            if x > 4, x + natural > width - 4 {
+                x = 4
+                y += 44
+            }
+            let rect = CGRect(x: x, y: y, width: natural, height: 44)
+            result.append(Tile(text: unit, rect: rect, glyph: glyph))
+            x = rect.maxX
+            glyph += unit.count
+        }
+        return result
+    }
+
+    var body: some View {
+        Canvas { ctx, bounds in
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            let width: CGFloat = 460
+            let current = tiles(for: text, width: width)
+            let scale = bounds.width / width
+            func cue(_ tile: Tile) -> Double {
+                times.indices.contains(tile.glyph) ? times[tile.glyph] : times.last ?? lineStart
+            }
+            let active = current.lastIndex { cue($0) <= clock }
+            var focus: CGRect?
+            var focusLabel: GraphicsContext.ResolvedText?
+            var rects = current.map(\.rect)
+            if let active {
+                let label = ctx.resolve(Text(verbatim: current[active].text)
+                    .font(.custom("BodoniSvtyTwoITCTT-BookIta", fixedSize: 100)).foregroundStyle(.white))
+                let measured = label.measure(in: CGSize(width: 100000, height: 999))
+                rects[active].size.width = max(74, measured.width + 12)
+                focusLabel = label
+            }
+            var occupied: [CGRect] = []
+            var lastTextBottom: CGFloat = 0
+            var start = 0
+            var y: CGFloat = 0
+            while start < rects.count {
+                var end = start + 1
+                var used = rects[start].width
+                while end < rects.count, used + rects[end].width <= width - 8 {
+                    used += rects[end].width
+                    end += 1
+                }
+                let hasFocus = active.map { (start..<end).contains($0) } ?? false
+                let rowHeight: CGFloat = hasFocus ? 132 : 44
+                let textInset = (rowHeight - 44) / 2
+                var x = max(4, (width - used) / 2)
+                let centeredX = x
+                let focusOffset = active.flatMap { (start..<end).contains($0) ? rects[start..<$0].reduce(CGFloat.zero) { $0 + $1.width } : nil }
+                var candidates = [x] + occupied.flatMap { [$0.minX, $0.maxX - used, $0.maxX, $0.minX - used] }
+                if let focusOffset, let active {
+                    candidates += occupied.flatMap { [$0.maxX - focusOffset, $0.minX - focusOffset - rects[active].width] }
+                }
+                var bestTop = CGFloat.infinity
+                for candidate in candidates {
+                    let left = max(4, min(candidate, width - 4 - used))
+                    var tileX = left
+                    var top = max(0, lastTextBottom - textInset)
+                    for i in start..<end {
+                        let inset = i == active ? 0 : textInset
+                        let right = tileX + rects[i].width
+                        for above in occupied where above.minX < right && above.maxX > tileX {
+                            top = max(top, above.maxY - inset)
+                        }
+                        tileX = right
+                    }
+                    if top < bestTop || (top == bestTop && abs(left - centeredX) < abs(x - centeredX)) {
+                        bestTop = top
+                        x = left
+                    }
+                }
+                y = bestTop
+                for i in start..<end {
+                    rects[i].origin = CGPoint(x: x, y: y + textInset)
+                    if i == active {
+                        focus = CGRect(x: x, y: y, width: rects[i].width, height: rowHeight)
+                    }
+                    occupied.append(i == active ? (focus ?? rects[i]) : rects[i])
+                    x += rects[i].width
+                }
+                lastTextBottom = rects[start].maxY
+                y = occupied.map(\.maxY).max() ?? 0
+                start = end
+            }
+            let viewport = bounds.height / scale
+            let offset = y <= viewport ? y - viewport : min(y - viewport, max(0, (focus?.midY ?? 0) - viewport / 2))
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.translateBy(x: 0, y: -offset)
+            for (i, tile) in current.enumerated() where i != active {
+                let r = rects[i]
+                let label = ctx.resolve(Text(verbatim: tile.text).font(.custom("HelveticaNeue-Light", fixedSize: 35)).foregroundStyle(.white))
+                ctx.draw(label, at: CGPoint(x: r.midX, y: r.midY), anchor: .center)
+                ctx.stroke(Path(r), with: .color(.white.opacity(0.72)), lineWidth: 0.85)
+                for x in [r.minX, r.maxX] {
+                    for y in [r.minY, r.maxY] {
+                        ctx.fill(Path(CGRect(x: x-1.25, y: y-1.25, width: 2.5, height: 2.5)), with: .color(.white))
+                    }
+                }
+            }
+            if let focus, let focusLabel {
+                let color = Self.colors[lineIndex % Self.colors.count]
+                if Self.motionFrames.isEmpty {
+                    ctx.fill(Path(focus), with: .color(color))
+                } else {
+                    let i = animated ? Int(max(0, clock) * 15) % Self.motionFrames.count : 12
+                    var mask = ctx.resolve(Self.motionFrames[i].body.interpolation(.none))
+                    mask.shading = .color(color)
+                    ctx.draw(mask, in: focus)
+                }
+                let size = focusLabel.measure(in: CGSize(width: 100000, height: 999))
+                let fit = min(1, (focus.width - 8) / max(1, size.width), focus.height / max(1, size.height))
+                var letters = ctx
+                letters.translateBy(x: focus.midX, y: focus.midY)
+                letters.scaleBy(x: fit, y: fit)
+                letters.draw(focusLabel, at: .zero, anchor: .center)
+
+            }
+        }
+        .accessibilityLabel(Text(verbatim: text))
+    }
+
+}
+
+private struct PixelLyricSentence: View {
+    let tint: Color
+    let text: String
+    let size: CGFloat
+    let times: [TimeInterval]
+    let clock: TimeInterval
+    let animate: Bool
+    let centered: Bool
+
+    private struct Token {
+        let text: String
+        let rect: CGRect
+        let cue: TimeInterval
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let tokens = layout(width: proxy.size.width)
+            let flash = flashWindow(tokens)
+            let height = tokens.last?.rect.maxY ?? 0
+            let fit = min(1, proxy.size.height / max(1, height))
+            ZStack(alignment: .topLeading) {
+                ForEach(tokens.indices, id: \.self) { i in
+                    let token = tokens[i]
+                    let flashing = flash.range.contains(i)
+                    let interval = tokens.indices.contains(i + 1) ? tokens[i + 1].cue - token.cue : 0.5
+                    Text(verbatim: token.text)
+                        .font(.custom("HelveticaNeue-Light", fixedSize: size))
+                        .foregroundStyle(.white)
+                        .lineLimit(1).minimumScaleFactor(0.1)
+                        .frame(width: token.rect.width, height: token.rect.height, alignment: .leading)
+                        .modifier(PixelReveal(age: clock - token.cue, motion: animate, tint: flashing ? flash.color : tint, revealDuration: min(0.86, max(0.30, interval * 1.15)), echo: flashing ? flash.phase : -1))
+                        .position(x: token.rect.midX, y: token.rect.midY)
+                }
+            }
+            .scaleEffect(fit, anchor: .topLeading)
+            .offset(y: (proxy.size.height - height * fit) * (centered ? 0.5 : 1))
+        }
+        .accessibilityLabel(Text(verbatim: text))
+    }
+
+    private func flashWindow(_ tokens: [Token]) -> (range: Range<Int>, phase: Double, color: Color) {
+        guard animate, let first = times.first else { return (0..<0, -1, tint) }
+        let age = clock - first
+        guard age >= 2.8 else { return (0..<0, -1, tint) }
+
+        // Derive each burst from playback time so pauses and redraws keep it stable.
+        let elapsed = age - 2.8
+        let slot = Int(elapsed / 1.35)
+        var rng = UInt64(first * 1000) &+ UInt64(slot) &* 0x9E3779B97F4A7C15
+        func sample() -> Double {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return Double(rng >> 11) / 9007199254740992
+        }
+        let offset = sample() * 0.72
+        let duration = 0.20 + sample() * 0.15
+        let local = elapsed - Double(slot) * 1.35 - offset
+        guard local >= 0, local < duration else { return (0..<0, -1, tint) }
+        let burstStart = clock - local
+        let visible = tokens.prefix { $0.cue + 0.86 <= burstStart }.count
+        guard visible > 0 else { return (0..<0, -1, tint) }
+        let start = Int(sample() * Double(visible))
+        let count = sample() < 0.4 ? 2 : 1
+        return (start..<min(visible, start + count), local / duration * 0.47, sample() < 0.5 ? .white : tint)
+    }
+
+    private func layout(width: CGFloat) -> [Token] {
+        let font = UIFont(name: "HelveticaNeue-Light", size: size) ?? UIFont.systemFont(ofSize: size, weight: .light)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        var result: [Token] = []
+        var x: CGFloat = 0, y: CGFloat = 0
+        var index = 0
+        for word in PaperLyricSentence.words(in: text) {
+            let latin = word.text.range(of: #"\p{script=Latin}"#, options: .regularExpression) != nil
+            let parts = latin ? [word.text] : word.text.map(String.init)
+            let widths = parts.map { ceil(($0 as NSString).size(withAttributes: attrs).width) }
+            let natural = widths.reduce(0, +)
+            let factor = min(1, width / max(1, natural))
+            let gap = word.spaceBefore && x > 0 ? size * 0.25 : 0
+            if x > 0 && x + gap + natural * factor > width {
+                x = 0
+                y += font.lineHeight + 3
+            } else { x += gap }
+            for (part, measured) in zip(parts, widths) {
+                let rect = CGRect(x: x, y: y, width: measured * factor, height: ceil(font.lineHeight))
+                result.append(Token(text: part, rect: rect, cue: times.indices.contains(index) ? times[index] : 0))
+                x = rect.maxX
+                index += part.count
+            }
         }
         return result
     }
@@ -11655,7 +11993,7 @@ private struct SyncedLyricsPairView: View {
     @State private var lines: [SyncedLyricLine] = []
     @AppStorage("playbackLyricStyle") private var lyricStyle = PlaybackLyricStyle.stickers
     @State private var lyricClock: TimeInterval = 0
-    @State private var currentIndex = 0
+    @State private var currentIndex = -1
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var displayedLine: String { lines.indices.contains(currentIndex) ? lines[currentIndex].text : "" }
@@ -11676,12 +12014,11 @@ private struct SyncedLyricsPairView: View {
 
     var body: some View {
         ZStack(alignment: contentAlignment) {
-            if lines.isEmpty == false {
+            if lines.indices.contains(currentIndex) {
                 paperLine(displayedLine, animate: !reduceMotion)
                     .background { snowSurface }
                     .id("\(song.id)-\(currentIndex)")
-                    .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
-                                            removal: .move(edge: .top).combined(with: .opacity)))
+                    .transition(.identity)
                     .foregroundStyle(palette.primaryText)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityElement(children: .combine)
@@ -11699,7 +12036,7 @@ private struct SyncedLyricsPairView: View {
         .task(id: query) {
             lines = []
             lyricClock = 0
-            currentIndex = 0
+            currentIndex = -1
             let embedded = song.lyricsText.map(LRCLIBLRCParser.parse) ?? []
             lines = embedded
             if embedded.contains(where: \.hasInlineTiming) { return }
@@ -11711,7 +12048,7 @@ private struct SyncedLyricsPairView: View {
             guard shouldRefresh else { return }
             while !Task.isCancelled {
                 refreshDisplayedLine()
-                do { try await Task.sleep(for: .milliseconds(lines.indices.contains(currentIndex) && !lines[currentIndex].glyphTimes.isEmpty ? 40 : 150)) }
+                do { try await Task.sleep(for: .milliseconds(!lines.indices.contains(currentIndex) || !lines[currentIndex].glyphTimes.isEmpty ? 40 : 150)) }
                 catch { return }
             }
         }
@@ -11722,20 +12059,73 @@ private struct SyncedLyricsPairView: View {
         if collectSnow && !displayedLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             GeometryReader { proxy in
                 let times = lines.indices.contains(currentIndex) ? lines[currentIndex].glyphTimes : []
-                let visible = lyricStyle == .stickers ? times.prefix { $0 <= lyricClock }.count : times.count
-                let key = LyricSnowMask.Key(song: song.id, text: displayedLine, size: proxy.size, stickers: lyricStyle == .stickers, visible: visible)
+                let visible = lyricStyle != .standard ? times.prefix { $0 <= lyricClock }.count : times.count
+                let key = LyricSnowMask.Key(song: song.id, text: displayedLine, size: proxy.size, style: lyricStyle.rawValue, visible: visible)
                 Color.clear.task(id: key) {
                     snowMask = LyricSnowMask(key: key, text: paperLine(displayedLine, time: lyricClock))
                 }
                 .preference(key: LyricSnowPreference.self, value: snowMask.flatMap {
-                    ($0.key.song == key.song && $0.key.text == key.text && $0.key.size == key.size && $0.key.stickers == key.stickers && $0.key.visible <= key.visible) ? LyricSnowSurface(mask: $0, frame: proxy.frame(in: .named("playback-snow-card"))) : nil
+                    ($0.key.song == key.song && $0.key.text == key.text && $0.key.size == key.size && $0.key.style == key.style && $0.key.visible <= key.visible) ? LyricSnowSurface(mask: $0, frame: proxy.frame(in: .named("playback-snow-card"))) : nil
                 })
             }
         }
     }
 
     @ViewBuilder private func paperLine(_ text: String, animate: Bool = false, time: TimeInterval? = nil) -> some View {
-        if lyricStyle == .standard {
+        if lyricStyle == .glassType, lines.indices.contains(currentIndex) {
+            let line = lines[currentIndex]
+            let variant = currentIndex % 4
+            let start = line.glyphTimes.first ?? line.timestamp
+            let interval = lines.indices.contains(currentIndex + 1) ? lines[currentIndex + 1].timestamp - start : 1.1
+            GeometryReader { proxy in
+                let preferredSize = max(16, 42 * fontScale)
+                let width = max(1, proxy.size.width - 4)
+                let height = proxy.size.height
+                let size = stride(from: preferredSize, through: CGFloat(16), by: -1).first { candidate in
+                    let font = UIFont(name: "AvenirNext-Bold", size: candidate) ?? .systemFont(ofSize: candidate, weight: .bold)
+                    let measured = (text as NSString).boundingRect(
+                        with: CGSize(width: width, height: .greatestFiniteMagnitude),
+                        options: [.usesLineFragmentOrigin, .usesFontLeading],
+                        attributes: [.font: font, .kern: -candidate * 0.045], context: nil)
+                    return ceil(measured.height) + candidate * 1.44 <= height
+                } ?? 16
+                let rows = GlassLyricRow.wrap(text, width: width, size: size)
+                let cues = rows.enumerated().map { index, row in
+                    line.glyphTimes.indices.contains(row.glyph) ? line.glyphTimes[row.glyph]
+                        : start + interval * Double(index) / Double(max(1, rows.count))
+                }
+                VStack(spacing: 0) {
+                    ForEach(rows.indices, id: \.self) { index in
+                        let elapsed = (time ?? lyricClock) - cues[index]
+                        let next = index + 1 < cues.count ? cues[index + 1] : start + interval
+                        let referenceDuration = [31.0, 32.0, 47.0, 31.0][variant] / 30
+                        let phase = min(1, max(0, elapsed / max(0.05, min(referenceDuration, next - cues[index]))))
+                        Text(verbatim: rows[index].text)
+                            .font(.custom("AvenirNext-Bold", fixedSize: size))
+                            .tracking(-size * 0.045)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .glassGlyphs(phase: animate ? phase : 1, variant: variant, fontSize: size, coverTint: song.magicColor)
+                            .padding(.vertical, -size * 0.72)
+                            .opacity(elapsed < 0 ? 0 : 1)
+                    }
+                }
+                .frame(width: width)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+
+            }
+        } else if lyricStyle == .colorTags {
+            let start = lines.indices.contains(currentIndex) ? lines[currentIndex].timestamp : 0
+            let clock = time ?? lyricClock
+            LyricColorTags(text: text, times: lines.indices.contains(currentIndex) ? lines[currentIndex].glyphTimes : [],
+                          clock: clock, lineIndex: currentIndex, lineStart: start, animated: animate)
+                .frame(maxWidth: .infinity, alignment: .center)
+        } else if lyricStyle == .pixel {
+            PixelLyricSentence(tint: palette.primaryText, text: text, size: 29 * fontScale,
+                               times: lines.indices.contains(currentIndex) ? lines[currentIndex].glyphTimes : [],
+                               clock: time ?? lyricClock, animate: animate, centered: containerHeight != nil)
+                .frame(maxWidth: 265 * fontScale, alignment: .leading)
+        } else if lyricStyle == .standard {
             Text(verbatim: text)
                 .font(lyricFont(size: 29 * fontScale, text: text))
                 .frame(maxWidth: 265 * fontScale, alignment: .leading)
@@ -11752,18 +12142,21 @@ private struct SyncedLyricsPairView: View {
     private static let lyricPresentationLead: TimeInterval = 0.04
 
     private func refreshDisplayedLine() {
-        let time = playbackTimeForSong() + Self.lyricPresentationLead
-        let index = lineIndex(at: time)
-        if lines.indices.contains(index), !lines[index].glyphTimes.isEmpty { lyricClock = time }
+        let playback = playbackTimeForSong()
+        let index = playback.map { lineIndex(at: $0) } ?? -1
+        if let playback, lines.indices.contains(index), !lines[index].glyphTimes.isEmpty {
+            lyricClock = (lyricStyle == .colorTags || lyricStyle == .glassType) ? playback : playback + Self.lyricPresentationLead
+        }
         guard index != currentIndex else { return }
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.34)) { currentIndex = index }
+        currentIndex = index
     }
 
-    private func playbackTimeForSong() -> TimeInterval {
+    private func playbackTimeForSong() -> TimeInterval? {
         let player = MPMusicPlayerController.systemMusicPlayer
-        guard matchesNowPlayingItem(player.nowPlayingItem) else { return 0 }
+        guard matchesNowPlayingItem(player.nowPlayingItem) else { return nil }
         let time = player.currentPlaybackTime
-        return time.isFinite ? max(0, time) : 0
+        guard time.isFinite, time >= 0, time > 0 || player.playbackState == .playing else { return nil }
+        return time
     }
 
     private func matchesNowPlayingItem(_ item: MPMediaItem?) -> Bool {
@@ -11787,7 +12180,7 @@ private struct SyncedLyricsPairView: View {
     }
 
     private func lineIndex(at playbackTime: TimeInterval) -> Int {
-        guard lines.isEmpty == false else { return 0 }
+        guard !lines.isEmpty else { return -1 }
 
         var lowerBound = 0
         var upperBound = lines.count
@@ -11801,7 +12194,10 @@ private struct SyncedLyricsPairView: View {
             }
         }
 
-        return max(0, lowerBound - 1)
+        let index = lowerBound - 1
+        guard index >= 0 else { return -1 }
+        let firstCue = lines[index].glyphTimes.first ?? lines[index].timestamp
+        return playbackTime >= firstCue ? index : -1
     }
 
     private func normalized(_ value: String) -> String {

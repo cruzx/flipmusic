@@ -222,3 +222,113 @@ static float2 cardWaveSlope(float2 position, float2 size, device const float *pa
     float edge = mix(-0.45, 1.65, smoothstep(0.0, 1.0, progress));
     return half4(half(smoothstep(edge - 0.23, edge + 0.23, depth)));
 }
+
+[[ stitchable ]] half4 lyricPixelReveal(float2 pos, SwiftUI::Layer layer, float age, half4 tint,
+                                       float echo, float4 bounds) {
+    half4 original = layer.sample(pos);
+    float h = max(1.0, bounds.w);
+    float y = (pos.y - bounds.y) / h;
+    bool scanning = echo >= 0;
+    float t = scanning ? echo / 0.47 : saturate(age / 0.64);
+    // Stepped resolution preserves the square edges as blocks resolve into strokes.
+    float scale = t < 0.46 ? 0.28 : (t < 0.62 ? 0.15 : (t < 0.80 ? 0.085 : 0.045));
+    float cell = max(1.0, h * scale);
+    float2 grid = floor((pos - bounds.xy) / cell);
+    float2 center = bounds.xy + (grid + 0.5) * cell;
+    float tick = floor(t * 12.0);
+    float seed = fluidHash(grid);
+    float flicker = fluidHash(grid + float2(tick, -tick));
+    float rowShift = (fluidHash(float2(grid.y, tick)) - 0.5) * cell;
+    center.x += rowShift;
+    half ink = 0;
+    for (int i = -1; i <= 1; ++i) {
+        for (int j = -1; j <= 1; ++j) {
+            ink = max(ink, layer.sample(center + float2(i, j) * cell * 0.31).a);
+        }
+    }
+    half intensity = half(flicker < 0.13 ? 0.35 : (flicker < 0.32 ? 0.72 : 1.0));
+    float bleach = smoothstep(0.43 + seed * 0.33, 0.92, t);
+    half3 color = mix(tint.rgb, half3(1), half(bleach));
+    half4 block = half4(color * intensity * ink, ink);
+    if (scanning) {
+        float pulse = smoothstep(0.0, 0.14, t) * (1.0 - smoothstep(0.65, 1.0, t));
+        float mask = pulse * smoothstep(0.25, 0.65, flicker);
+        return mix(original, block, half(mask));
+    }
+    float onset = (1.0 - saturate(y)) * 0.32 + seed * 0.12;
+    block *= half(smoothstep(onset, onset + 0.04, t));
+    return mix(block, original, half(smoothstep(0.71 + seed * 0.18, 1.0, t)));
+}
+
+// Each frame contains a horizontal displacement field and a separate visibility row.
+[[ stitchable ]] half4 glassLyric(float2 p, SwiftUI::Layer layer, float2 size,
+                                 float phase, float variant, float fontSize,
+                                 texture2d<half> field, half4 coverTint) {
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float durationFrames = variant == 0 || variant == 3 ? 31 : variant == 1 ? 32 : 47;
+    float frame = round(saturate(phase) * durationFrames) * 47 / durationFrames;
+    float x = (41.5 + 425 * p.x / max(1.0f, size.x)) / 512;
+    float row = (variant * 48 + floor(frame)) * 2 + 0.5;
+    float next = floor(frame) < 47 ? row + 2 : row;
+    float3 motion = 0;
+    // Filter across neighboring columns only: adjacent texture rows hold different frames.
+    for (int tap = -2; tap <= 2; ++tap) {
+        float u = x + float(tap) / 512;
+        float weight = (3 - abs(tap)) / 9.0;
+        motion += weight * float3(mix(field.sample(linearSampler, float2(u,row/384)),
+                                      field.sample(linearSampler, float2(u,next/384)), half(fract(frame))).rgb);
+    }
+    float2 edge = float2(mix(field.sample(linearSampler,float2(x,(row+1)/384)),
+                             field.sample(linearSampler,float2(x,(next+1)/384)),half(fract(frame))).rg);
+    float visibility = edge.r;
+    float lineHeight = fontSize * 1.2;
+    float center = size.y * 0.5;
+    if (size.y > fontSize * 3.2) {
+        float first = fontSize * 0.72 + lineHeight * 0.5;
+        center = first + round((p.y - first) / lineHeight) * lineHeight;
+    }
+    float2 source = float2(p.x + (motion.r * 255 - 128) * (160.0/255) * size.x / 425,
+                          center + (p.y-center)*motion.b*4 + (motion.g*255-128)*(160.0/255)*fontSize/48);
+    float across = clamp(2 * p.x / max(size.x, 1.0f) - 1, -1.0f, 1.0f);
+    float endWeight = smoothstep(0.40, 1.0, abs(across));
+    float depth = endWeight * (1 - smoothstep(0.45, 0.95, phase));
+    // Anchor each end at its outer edge as its letterforms come toward the viewer.
+    float2 anchor = float2(across < 0 ? 0 : size.x, center);
+    source = anchor + (source - anchor) / (1 + float2(0.28, 0.42) * depth);
+    // Project an inclined convex lens across the entering row.
+    float direction = (variant == 0 || variant == 2) ? -1.0 : 1.0;
+    float lensRadius = max(fontSize * 1.45, size.x * 0.17);
+    float progress = mix(phase, smoothstep(0.0, 1.0, phase), 0.68);
+    float travel = direction > 0 ? progress : 1 - progress;
+    float arc = sin(progress * M_PI_F);
+    float tilt = direction * (0.14 + 0.18 * arc);
+    float2 lensCenter = float2(mix(-lensRadius, size.x + lensRadius, travel),
+                               center - fontSize * 0.13 * arc);
+    float2 local = p - lensCenter;
+    float2 lensUV = float2(local.x + tilt * local.y, local.y * 1.3) / lensRadius;
+    float lensWeight = 1 - smoothstep(0.04, 1.0, dot(lensUV, lensUV));
+    source -= lensWeight * float2(local.x * (0.20 + 0.09 * arc) + tilt * local.y, local.y * 0.18);
+    // Each stroke settles locally just behind the passing lens.
+    float lag = -direction * local.x / lensRadius;
+    float wake = smoothstep(0.15, 0.55, lag) * (1 - smoothstep(0.55, 1.85, lag));
+    source.y += fontSize * 0.095 * wake * sin((lag - 0.15) * 4.4);
+    source = mix(p, source, 1 - smoothstep(0.92,1.0,phase));
+    float softness = edge.g;
+    float radius = softness * fontSize * 0.13;
+    half4 ink = layer.sample(source);
+    if (radius > 0.1) {
+        ink = ink * 0.4h + 0.15h * (layer.sample(source + float2(radius,0))
+            + layer.sample(source - float2(radius,0)) + layer.sample(source + float2(0,radius))
+            + layer.sample(source - float2(0,radius)));
+    }
+    // The refracted rim picks up the cover hue in proportion to the local bend.
+    float bend = saturate(length(source - p) / max(1.0f, fontSize * 0.4));
+    if (bend > 0.01 && ink.a > 0.001h) {
+        float2 normal = normalize(source - p);
+        half neighbor = layer.sample(source + normal * max(1.0f, fontSize * 0.045)).a;
+        half rim = saturate((ink.a - neighbor) / ink.a);
+        half tintAmount = half(bend * (1 - smoothstep(0.86, 1.0, phase))) * (0.16h + 0.50h * rim);
+        ink.rgb = mix(ink.rgb, coverTint.rgb * ink.a, tintAmount);
+    }
+    return ink * half(visibility);
+}
