@@ -23,6 +23,39 @@ final class musicfindUITests: XCTestCase {
     }
 
     @MainActor
+    func testMistButton() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--card-surge-test", "--wave-preview", "--garden-fixture", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        let effects = app.buttons["player-effects-button"]
+        XCTAssertTrue(effects.waitForExistence(timeout: 10))
+        effects.tap()
+        let mist = app.buttons["player-mist"]
+        let garden = app.buttons["player-garden"]
+        XCTAssertTrue(mist.waitForExistence(timeout: 5))
+        app.buttons["player-default"].tap()
+        garden.tap()
+        XCTAssertTrue(garden.isSelected)
+        mist.tap()
+        XCTAssertTrue(mist.isSelected)
+        XCTAssertTrue(garden.isSelected)
+        let ripples = app.buttons["player-ripples"]
+        XCTAssertFalse(ripples.isEnabled)
+        garden.tap()
+        ripples.tap()
+        XCTAssertTrue(ripples.isSelected)
+        XCTAssertTrue(mist.isSelected)
+        XCTAssertTrue(app.buttons["wave-palette"].exists)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "PlaybackEffects"
+        shot.lifetime = .keepAlways
+        add(shot)
+        app.buttons["player-default"].tap()
+        XCTAssertFalse(mist.isSelected)
+        XCTAssertFalse(garden.isSelected)
+    }
+
+    @MainActor
     func testExample() throws {
         // UI tests must launch the application that they test.
         let app = XCUIApplication()

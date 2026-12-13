@@ -8217,6 +8217,10 @@ private extension View {
 private enum PlaybackLyricStyle: String { case stickers, standard, pixel, colorTags, glassType }
 
 private struct PlaybackEffectsSheet: View {
+    @Binding var wavesEnabled: Bool
+    @Binding var gardenEnabled: Bool
+    @Binding var ripplesEnabled: Bool
+    @Binding var wavePalette: Int
     @Binding var snowStyle: PlaybackSnowStyle
     @AppStorage("playbackLyricStyle") private var lyricStyle = PlaybackLyricStyle.stickers
     @State private var lyricsTab = false
@@ -8248,7 +8252,7 @@ private struct PlaybackEffectsSheet: View {
                     card("Stickers", selected: lyricStyle == .stickers, action: { lyricStyle = .stickers }) {
                         HStack(spacing: 0) {
                             ForEach(Array(sample.enumerated()), id: \.offset) { index, character in
-                                Image(uiImage: CutPaperLyrics.tile(character, index: index, size: 23, scale: displayScale))
+                                Image(uiImage: CutPaperLyrics.tile(character, index: index, size: 23, scale: displayScale, ink: .init(lyricTint)))
                                     .offset(y: CGFloat([1, -2, 0, 2][index % 4]))
                             }
                         }
@@ -8280,18 +8284,41 @@ private struct PlaybackEffectsSheet: View {
                     }
                 }.scrollIndicators(.hidden)
             } else {
-                HStack(spacing: 9) {
-                    card("Snow Globe", selected: snowStyle == .globe, action: { snowStyle = .globe }) {
-                        snowPreview(globe: true)
-                    }
-                    card("Snowfall", selected: snowStyle == .falling, action: { snowStyle = .falling }) {
-                        snowPreview(globe: false)
-                    }
-                    card("Off", selected: snowStyle == .off, action: { snowStyle = .off }) {
-                        Image(systemName: "circle.slash").font(.system(size: 26, weight: .thin))
-                            .foregroundStyle(.white.opacity(0.42))
-                    }
-                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 3), spacing: 9) {
+                            card("Default", selected: effectCount == 0, action: {
+                                wavesEnabled = false
+                                gardenEnabled = false
+                                ripplesEnabled = false
+                                snowStyle = .off
+                            }) { effectIcon(.record) }.accessibilityIdentifier("player-default")
+                            effect("Liquid Waves", .waves, wavesEnabled, "mist") { wavesEnabled.toggle() }
+                            effect("Album Garden", .flower, gardenEnabled, "garden") { gardenEnabled.toggle() }
+                            effect("Beat Ripples", .ripples, ripplesEnabled, "ripples") { ripplesEnabled.toggle() }
+                            effect("Snow Globe", .globe, snowStyle.hasGlobe, "globe") {
+                                snowStyle = snowStyle.toggling(.globe)
+                            }
+                            effect("Snowfall", .snow, snowStyle.hasFalling, "falling") {
+                                snowStyle = snowStyle.toggling(.falling)
+                            }
+                        }
+                        Text("Choose up to two effects").font(.footnote).foregroundStyle(.secondary)
+                        if wavesEnabled {
+                            Menu {
+                                Picker("Wave Colors", selection: $wavePalette) {
+                                    Text("Album Mist").tag(0)
+                                    Text("Glacial Iris").tag(1)
+                                    Text("Apricot Rose").tag(2)
+                                }
+                            } label: {
+                                Label("Wave Colors", systemImage: "paintpalette").font(.subheadline)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .accessibilityIdentifier("wave-palette")
+                        }
+                    }.padding(.bottom, 12)
+                }.scrollIndicators(.hidden)
             }
             Spacer(minLength: 0)
         }
@@ -8330,10 +8357,10 @@ private struct PlaybackEffectsSheet: View {
     private func card<Preview: View>(_ title: LocalizedStringKey, selected: Bool, action: @escaping () -> Void,
                                      @ViewBuilder preview: () -> Preview) -> some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: lyricsTab ? .leading : .center, spacing: 0) {
                 preview().lineLimit(1).minimumScaleFactor(0.6)
                     .frame(maxWidth: .infinity).frame(height: 90).accessibilityHidden(true)
-                Text(title).font(.subheadline.weight(.semibold)).padding(.horizontal, 10).padding(.bottom, 12)
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.72).padding(.horizontal, 10).padding(.bottom, 12)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.white.opacity(selected ? 0.115 : 0.045))
@@ -8349,49 +8376,106 @@ private struct PlaybackEffectsSheet: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func snowPreview(globe: Bool) -> some View {
-        Canvas { context, size in
-            let scale = min(size.width / 108, size.height / 88)
-            var ctx = context
-            ctx.translateBy(x: size.width / 2, y: size.height / 2)
-            ctx.scaleBy(x: scale, y: scale)
-            let ice = Color(red: 0.77, green: 0.87, blue: 0.93)
-            if globe {
-                // Two sparse orbits imply suspended motion without drawing a vessel.
-                ctx.rotate(by: .degrees(-28))
-                for orbit in 0..<2 {
-                    for i in 0..<29 {
-                        let t = Double(i) * 2 * .pi / 29
-                        let x = cos(t) * (orbit == 0 ? 30 : 15)
-                        let y = sin(t) * (orbit == 0 ? 13 : 24)
-                        let depth = (sin(t + Double(orbit)) + 1) * 0.5
-                        let r = 0.65 + depth * 1.05
-                        ctx.fill(Path(ellipseIn: CGRect(x: x-r, y: y-r, width: 2*r, height: 2*r)),
-                                 with: .color(ice.opacity(0.24 + 0.72 * depth)))
-                    }
-                }
-            } else {
-                for column in 0..<5 {
-                    let count = [3, 5, 6, 4, 3][column]
-                    for row in 0..<count {
-                        let depth = Double(row + 1) / Double(count)
-                        let x = Double(column - 2) * 12 - Double(row) * 2.1 + 4
-                        let y = Double(row) * 8 - Double(count - 1) * 4 + Double([0, -5, 3, 0, 5][column])
-                        let r = 0.75 + depth * 1.15
-                        ctx.fill(Path(ellipseIn: CGRect(x: x-r, y: y-r, width: 2*r, height: 2*r)),
-                                 with: .color(ice.opacity(0.20 + 0.75 * depth)))
-                    }
-                }
-            }
-        }
+    private var effectCount: Int {
+        [wavesEnabled, gardenEnabled, ripplesEnabled, snowStyle.hasGlobe, snowStyle.hasFalling].filter { $0 }.count
     }
 
+    private func effect(_ name: LocalizedStringKey, _ icon: EffectIcon, _ selected: Bool,
+                        _ id: String, action: @escaping () -> Void) -> some View {
+        let locked = !selected && effectCount >= 2
+        return card(name, selected: selected, action: action) { effectIcon(icon) }
+            .disabled(locked).opacity(locked ? 0.42 : 1)
+            .accessibilityIdentifier("player-" + id)
+    }
+
+    private enum EffectIcon { case record, waves, flower, globe, snow, ripples }
+
+    private func effectIcon(_ icon: EffectIcon) -> some View {
+        // All six marks share a 44-point canvas and the same rounded stroke.
+        Canvas { context, _ in
+            var path = Path()
+            func line(_ x: CGFloat, _ y: CGFloat, _ u: CGFloat, _ v: CGFloat) {
+                path.move(to: CGPoint(x: x, y: y))
+                path.addLine(to: CGPoint(x: u, y: v))
+            }
+            func ring(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat) {
+                path.addEllipse(in: CGRect(x: x-r, y: y-r, width: 2*r, height: 2*r))
+            }
+            let center = CGPoint(x: 22, y: 22)
+            switch icon {
+            case .record:
+                ring(22, 22, 17)
+                ring(22, 22, 5)
+                for angle in [0, 180] {
+                    path.move(to: CGPoint(x: angle == 0 ? 34 : 10, y: 22))
+                    path.addArc(center: center, radius: 12, startAngle: .degrees(Double(angle)),
+                                endAngle: .degrees(Double(angle + 64)), clockwise: false)
+                }
+            case .waves:
+                for y: CGFloat in [12, 22, 32] {
+                    path.move(to: CGPoint(x: 4, y: y))
+                    path.addCurve(to: CGPoint(x: 22, y: y), control1: CGPoint(x: 11, y: y-7), control2: CGPoint(x: 15, y: y-7))
+                    path.addCurve(to: CGPoint(x: 40, y: y), control1: CGPoint(x: 29, y: y+7), control2: CGPoint(x: 33, y: y+7))
+                }
+            case .flower:
+                ring(22, 22, 4)
+                for i in 0..<6 {
+                    let turn = CGAffineTransform(translationX: 22, y: 22).rotated(by: .pi * CGFloat(i) / 3)
+                    path.addEllipse(in: CGRect(x: -4.7, y: -18, width: 9.4, height: 12), transform: turn)
+                }
+            case .globe:
+                ring(22, 19, 14)
+                path.addRoundedRect(in: CGRect(x: 10, y: 33, width: 24, height: 6), cornerSize: CGSize(width: 3, height: 3))
+                line(20, 13, 20, 23)
+                line(15, 18, 25, 18)
+                line(28, 23, 28, 24)
+                line(15, 25, 15, 25.5)
+            case .snow:
+                for i in 0..<6 {
+                    let turn = CGAffineTransform(translationX: 22, y: 22).rotated(by: .pi * CGFloat(i) / 3)
+                    var arm = Path()
+                    arm.move(to: .zero)
+                    arm.addLine(to: CGPoint(x: 0, y: -18))
+                    arm.move(to: CGPoint(x: -5, y: -14))
+                    arm.addLine(to: CGPoint(x: 0, y: -9))
+                    arm.addLine(to: CGPoint(x: 5, y: -14))
+                    path.addPath(arm, transform: turn)
+                }
+            case .ripples:
+                for radius in [5.0, 11.0, 17.0] { ring(22,22,radius) }
+            }
+            context.stroke(path, with: .color(.white.opacity(0.92)),
+                           style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 44, height: 44)
+    }
+}
+
+private struct PlayerGarden: View {
+    let motion: () -> SIMD2<Double>
+    let song: DemoSong
+    let thermal: ProcessInfo.ThermalState
+    @ObservedObject private var token: PlayerArtworkRevisionToken
+
+    init(song: DemoSong, thermal: ProcessInfo.ThermalState, motion: @escaping () -> SIMD2<Double>) {
+        self.motion = motion
+        self.song = song
+        self.thermal = thermal
+        _token = ObservedObject(wrappedValue: PlayerArtworkWarmupCache.shared.token(for: song.id))
+    }
+
+    var body: some View {
+        let _ = token.revision
+        AlbumGarden(motion: motion, thermal: thermal, songID: song.id, artwork: song.artworkImage ?? PlayerArtworkWarmupCache.shared.artwork(for: song),
+                    fallback: song.magicColor)
+    }
 }
 
 private struct FluidPlayerOverlay: View {
     private enum SwipeAxis {
         case horizontal
         case vertical
+        case mistStroke
     }
 
     let songs: [DemoSong]
@@ -8434,6 +8518,15 @@ private struct FluidPlayerOverlay: View {
     @State private var spatialMotion = SpatialArtworkMotionObserver()
     @State private var isShareComposerPresented = false
 
+    @AppStorage("playerCardLiquidWaves") private var wavesEnabled = false
+    @AppStorage("playerCardGarden") private var gardenEnabled = false
+    @AppStorage("playerCardBeatRipples") private var ripplesEnabled = false
+    @AppStorage("playerWavePalette") private var wavePalette = 0
+    @State private var inkTouch = InkTouch()
+    @State private var effectHeat = ProcessInfo.processInfo.thermalState
+    private var hasWaveControl: Bool {
+        showsBackdrop && usesCardChrome && !isLandscape && snowGlobe != nil
+    }
     @State private var showsSnowOptions = false
     @AppStorage("playbackSnowStyle") private var snowStyle = PlaybackSnowStyle.globe
     private var transitionDuration: Double { reduceMotion ? 0.22 : (usesCardChrome ? 0.34 : 0.56) }
@@ -8452,7 +8545,9 @@ private struct FluidPlayerOverlay: View {
             ZStack {
                 if showsBackdrop {
                     ZStack {
-                        if usesCardChrome && !isLandscape {
+                        if hasWaveControl && gardenEnabled {
+                            Color.black // The opaque garden fully covers the animated backdrop.
+                        } else if usesCardChrome && !isLandscape {
                             FluidPlayerBackdrop(song: targetSong ?? currentSong, isLandscape: false,
                                                 motionChannel: spatialMotion.detailChannel, usesCardBackdrop: true)
                                 .environment(\.playerVisualsActive, visualsActive)
@@ -8473,8 +8568,26 @@ private struct FluidPlayerOverlay: View {
                         }
                         }
                     }
+                    .overlay {
+                        if hasWaveControl && gardenEnabled {
+                            PlayerGarden(song: currentSong, thermal: effectHeat) {
+                                let tilt = spatialMotion.gardenTilt
+                                let rate = spatialMotion.snowRotation
+                                let impulse = spatialMotion.snowAcceleration
+                                let x = Double(tilt.width) + rate.y * 0.32 - rate.z * 0.24
+                                let y = Double(tilt.height) + rate.x * 0.32
+                                return SIMD2(x, y) + impulse * 2.4
+                            }
+                                .transition(.opacity)
+                        }
+                        if hasWaveControl && wavesEnabled && visualsActive {
+                            LiquidWaves(touch: inkTouch, economy: economyMode, thermal: effectHeat, tint: currentSong.magicColor, style: wavePalette, motion: { spatialMotion.inkMotion })
+                                .opacity(gardenEnabled ? 0.52 : 0.88)
+                                .transition(.opacity)
+                        }
+                    }
                     .compositingGroup()
-                .modifier(CardBeatRipples(song: currentSong, active: usesCardChrome && !isLandscape && visualsActive && isPlaying && !accessibilityReduceMotion, economy: economyMode, snow: usesCardChrome && !isLandscape && snowStyle != .off ? snowGlobe : nil, snowStyle: snowStyle, animateSnow: playbackVisualsActive && !accessibilityReduceMotion, motion: spatialMotion, obstacles: snowControls, lyricSurface: lyricSnowSurface))
+                .modifier(CardBeatRipples(song: currentSong, active: ripplesEnabled && usesCardChrome && !isLandscape && visualsActive && isPlaying && !accessibilityReduceMotion, economy: economyMode, snow: usesCardChrome && !isLandscape && snowStyle != .off ? snowGlobe : nil, snowStyle: snowStyle, animateSnow: playbackVisualsActive && !accessibilityReduceMotion, motion: spatialMotion, obstacles: snowControls, lyricSurface: lyricSnowSurface))
                 }
 
                 ForEach(backdropSongs) { song in
@@ -8509,9 +8622,12 @@ private struct FluidPlayerOverlay: View {
                     .fill(.white.opacity(0.001))
                     .frame(width: proxy.size.width, height: proxy.size.height)
                     .contentShape(Rectangle())
-                    .gesture(playerSwipeGesture())
+                    .gesture(playerSwipeGesture(size: proxy.size, origin: proxy.frame(in: .global).origin))
                     .simultaneousGesture(
                         SpatialTapGesture().onEnded { value in
+                            if hasWaveControl && wavesEnabled && !accessibilityReduceMotion {
+                                inkTouch.stir(value.location, in: proxy.size)
+                            }
                             guard isPlaybackTap(
                                 at: value.location,
                                 in: proxy.size,
@@ -8548,6 +8664,7 @@ private struct FluidPlayerOverlay: View {
                             } label: {
                                 cardToolIcon("snowflake", tint: palette.primaryText)
                             }
+                            .accessibilityIdentifier("player-effects-button")
                             .accessibilityLabel(String(localized: "Player effects"))
                         } else {
                             Button { isShareComposerPresented = true } label: {
@@ -8566,7 +8683,7 @@ private struct FluidPlayerOverlay: View {
             .contentShape(Rectangle())
         }
         .environment(\.collectLyricSnow, snowGlobe != nil && !isLandscape && snowStyle != .off)
-        .environment(\.globeLyricCollision, snowStyle == .globe)
+        .environment(\.globeLyricCollision, snowStyle.hasGlobe)
         .onPreferenceChange(LyricSnowPreference.self) { lyricSnowSurface = $0 }
         .coordinateSpace(name: "playback-snow-card")
         .onPreferenceChange(SnowControlFrames.self) { frames in
@@ -8581,7 +8698,7 @@ private struct FluidPlayerOverlay: View {
             }
         }
         .background {
-            if usesCardChrome && !isLandscape && snowStyle == .globe {
+            if usesCardChrome && !isLandscape && snowStyle.hasGlobe {
                 GlobeHapticSurface(observer: spatialMotion).allowsHitTesting(false)
             }
         }
@@ -8592,7 +8709,8 @@ private struct FluidPlayerOverlay: View {
         .scaleEffect(usesExternalPresentation || isContentVisible ? 1 : 0.985)
         .animation(usesExternalPresentation ? nil : .easeOut(duration: 0.18), value: isContentVisible)
         .onAppear {
-            spatialMotion.updateThermalState(ProcessInfo.processInfo.thermalState)
+            effectHeat = ProcessInfo.processInfo.thermalState
+            spatialMotion.updateThermalState(effectHeat)
             if isContentVisible {
                 syncCurrentIndex()
                 preloadNearbyArtwork()
@@ -8629,11 +8747,12 @@ private struct FluidPlayerOverlay: View {
             updateSpatialMotionActivity()
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
-            spatialMotion.updateThermalState(ProcessInfo.processInfo.thermalState)
+            effectHeat = ProcessInfo.processInfo.thermalState
+            spatialMotion.updateThermalState(effectHeat)
         }
         .sheet(isPresented: $showsSnowOptions) {
-            PlaybackEffectsSheet(snowStyle: $snowStyle, tint: currentSong.magicColor, lyricTint: palette.primaryText, songTitle: currentSong.title)
-                .presentationDetents([.height(244), .large])
+            PlaybackEffectsSheet(wavesEnabled: $wavesEnabled, gardenEnabled: $gardenEnabled, ripplesEnabled: $ripplesEnabled, wavePalette: $wavePalette, snowStyle: $snowStyle, tint: currentSong.magicColor, lyricTint: palette.primaryText, songTitle: currentSong.title)
+                .presentationDetents([.height(412), .large])
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $isShareComposerPresented) {
@@ -8660,7 +8779,7 @@ private struct FluidPlayerOverlay: View {
     private func updateSpatialMotionActivity() {
         if playbackVisualsActive && allowsSpatialMotion {
             spatialMotion.start(recenterWhenStill: usesCardChrome && !isLandscape,
-                                globeHaptics: usesCardChrome && !isLandscape && snowGlobe != nil && snowStyle == .globe)
+                                globeHaptics: usesCardChrome && !isLandscape && snowGlobe != nil && snowStyle.hasGlobe)
         } else {
             spatialMotion.pause()
         }
@@ -8712,9 +8831,19 @@ private struct FluidPlayerOverlay: View {
         return max(min(offset, 110), -110)
     }
 
-    private func playerSwipeGesture() -> some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .global)
+    private var blocksUpwardDismiss: Bool { hasWaveControl && wavesEnabled }
+
+    private func playerSwipeGesture(size: CGSize, origin: CGPoint) -> some Gesture {
+        let interactive = hasWaveControl && wavesEnabled && !accessibilityReduceMotion
+        let surface = CGRect(x: origin.x + size.width*0.14, y: origin.y + 64,
+                             width: size.width*0.72, height: max(0, size.height*0.60 - 64))
+        return DragGesture(minimumDistance: interactive ? 3 : 14, coordinateSpace: .global)
             .onChanged { value in
+                if interactive && surface.contains(value.startLocation) {
+                    let point = CGPoint(x: value.location.x - origin.x, y: value.location.y - origin.y)
+                    inkTouch.stir(point, in: size)
+                    return
+                }
                 guard !isTransitioning, !isSwipeDismissing else { return }
                 let horizontal = value.translation.width
                 let vertical = value.translation.height
@@ -8722,10 +8851,18 @@ private struct FluidPlayerOverlay: View {
                     let horizontalDistance = abs(horizontal)
                     let verticalDistance = abs(vertical)
                     if max(horizontalDistance, verticalDistance) >= 10 {
-                        swipeAxis = horizontalDistance > verticalDistance * 1.35
-                            ? .horizontal
-                            : .vertical
+                        if horizontalDistance > verticalDistance * 1.35 {
+                            swipeAxis = .horizontal
+                        } else {
+                            swipeAxis = blocksUpwardDismiss && vertical < 0 ? .mistStroke : .vertical
+                        }
                     }
+                }
+                if swipeAxis == .mistStroke {
+                    if interactive {
+                        inkTouch.stir(CGPoint(x: value.location.x - origin.x, y: value.location.y - origin.y), in: size)
+                    }
+                    return
                 }
                 if swipeAxis != nil, isSwipeInteracting == false {
                     isSwipeInteracting = true
@@ -8736,7 +8873,7 @@ private struct FluidPlayerOverlay: View {
                     var transaction = Transaction()
                     transaction.animation = nil
                     withTransaction(transaction) {
-                        verticalDragOffset = max(-dismissTravel, min(vertical, dismissTravel))
+                        verticalDragOffset = max(blocksUpwardDismiss ? 0 : -dismissTravel, min(vertical, dismissTravel))
                         onSwipeProgress(min(1, abs(verticalDragOffset) / dismissTravel))
                     }
                     return
@@ -8754,6 +8891,7 @@ private struct FluidPlayerOverlay: View {
                     resumeSwipeMotionIfNeeded()
                     return
                 }
+                if resolvedAxis == .mistStroke { return }
                 if resolvedAxis == .vertical {
                     dragOffset = 0
                     finishDismissDrag(value)
@@ -8768,7 +8906,9 @@ private struct FluidPlayerOverlay: View {
         let translation = value.translation.height
         let predicted = value.predictedEndTranslation.height
         let direction: CGFloat = (translation == 0 ? predicted : translation) >= 0 ? 1 : -1
-        let shouldDismiss = abs(translation) > 92 || abs(predicted) > 170
+        let shouldDismiss = blocksUpwardDismiss
+            ? translation >= 0 && (translation > 92 || predicted > 170)
+            : abs(translation) > 92 || abs(predicted) > 170
         guard shouldDismiss else {
             withAnimation(.smooth(duration: 0.24, extraBounce: 0.08)) {
                 verticalDragOffset = 0
@@ -9013,12 +9153,11 @@ private struct CardBeatRipples: ViewModifier {
                             if let snow {
                                 Canvas { context, size in
                                     let time = frame.date.timeIntervalSinceReferenceDate
-                                    switch snowStyle {
-                                    case .off: break
-                                    case .globe:
+                                    if snowStyle.hasGlobe {
                                         snow.draw(in: context, size: size, time: time, packets: packets,
                                                   shake: motion.snowAcceleration, rotation: motion.snowRotation, animate: animateSnow, obstacles: obstacles, lyricSurface: lyricSurface)
-                                    case .falling:
+                                    }
+                                    if snowStyle.hasFalling {
                                         snow.drawSnowfall(in: context, size: size, time: time, animate: animateSnow, surface: lyricSurface, shake: motion.snowAcceleration)
                                     }
                                 }
@@ -9762,6 +9901,7 @@ private struct GlobeHapticSurface: UIViewRepresentable {
 
 @MainActor
 private final class SpatialArtworkMotionObserver {
+    private(set) var inkMotion: InkMotion?
     private(set) var snowRotation = SIMD3<Double>.zero
     private(set) var snowAcceleration = SIMD2<Double>.zero
     let detailChannel = SpatialMotionChannel()
@@ -9770,6 +9910,7 @@ private final class SpatialArtworkMotionObserver {
     private var recentersCard = false
     private var baseline: CMAcceleration?
     private var smoothed = CGSize.zero
+    var gardenTilt: CGSize { manager.isDeviceMotionActive ? smoothed : detailChannel.parallax }
     private var lastDetailPublished = CGSize.zero
     private var lastDetailPublishTime = Date.distantPast
     private var thermalState = ProcessInfo.processInfo.thermalState
@@ -9876,6 +10017,8 @@ private final class SpatialArtworkMotionObserver {
             let impulse = motion.userAcceleration
             snowAcceleration = SIMD2(-impulse.x, impulse.y)
             let gravity = motion.gravity
+            inkMotion = InkMotion(gravity: SIMD3(gravity.x, gravity.y, gravity.z),
+                                  rotation: SIMD2(rate.y, rate.x))
             if recentersCard && stillness.shouldRecenter(rotationRate: snowRotation) {
                 baseline = gravity
                 resetParallax()
@@ -9914,6 +10057,7 @@ private final class SpatialArtworkMotionObserver {
         neutralAttitude = nil
         pulseAttitude = nil
         globeHapticsEnabled = false
+        inkMotion = nil
         snowRotation = .zero
         snowAcceleration = .zero
         manager.stopDeviceMotionUpdates()
@@ -9925,6 +10069,7 @@ private final class SpatialArtworkMotionObserver {
         neutralAttitude = nil
         pulseAttitude = nil
         globeHapticsEnabled = false
+        inkMotion = nil
         snowRotation = .zero
         snowAcceleration = .zero
         manager.stopDeviceMotionUpdates()
@@ -10223,9 +10368,22 @@ private struct FluidPlayerPage: View, Equatable {
 
 #if DEBUG
 struct CardSongSurgePreview: View {
+    @State private var previewSnow = PlaybackSnowGlobe()
     @State private var selectedIndex = 0
     @Environment(\.playerEconomyMode) private var economyMode
     private let tracks: [DemoSong] = {
+        if ProcessInfo.processInfo.arguments.contains("--garden-blue-fixture") {
+            let blue = UIGraphicsImageRenderer(size: CGSize(width: 128, height: 128)).image { ctx in
+                UIColor.systemBlue.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 128, height: 128))
+                UIColor.white.setFill()
+                ctx.cgContext.fillEllipse(in: CGRect(x: 36, y: 36, width: 56, height: 56))
+            }
+            return [DemoSong(id: 402, title: "Blue", artist: "FlipMusic", colors: [.white], artworkImage: blue)]
+        }
+        if ProcessInfo.processInfo.arguments.contains("--garden-fixture") {
+            return [DemoSong(id: 401, title: "Christmas", artist: "FlipMusic", colors: [.white], artworkImage: UIImage(named: "ChristmasSleeve"))]
+        }
         guard let base = ProcessInfo.processInfo.environment["FLIPMUSIC_TEST_COVER_BASE"] else {
             return Array(DemoSong.library.prefix(2))
         }
@@ -10239,6 +10397,7 @@ struct CardSongSurgePreview: View {
         FluidPlayerOverlay(
             songs: tracks, nowPlaying: tracks[selectedIndex], isPlaying: true,
             isContentVisible: true, isLandscape: false,
+            snowGlobe: ProcessInfo.processInfo.arguments.contains("--wave-preview") ? previewSnow : nil,
             onClose: {}, onSwipeDismiss: {}, onTogglePlayback: {},
             onSongChange: { song in
                 if let index = tracks.firstIndex(where: { $0.id == song.id }) { selectedIndex = index }
@@ -11501,11 +11660,32 @@ private struct OneWayMarqueeTitle: View {
 /// Small reusable printed tiles. The same letter keeps its angle while the line moves.
 @MainActor
 private enum CutPaperLyrics {
+    struct Ink {
+        let color: UIColor
+        let key: Int
+
+        init(_ title: Color) {
+            let source = UIColor(title)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+            source.getRed(&r, green: &g, blue: &b, alpha: nil)
+            key = Int((r*255).rounded()) * 65536 + Int((g*255).rounded()) * 256 + Int((b*255).rounded())
+            let lightness = 0.2126*r + 0.7152*g + 0.0722*b
+            if min(r,g,b) >= 0.99 {
+                color = .black
+            } else if lightness >= 0.56 {
+                var hue: CGFloat = 0, saturation: CGFloat = 0
+                source.getHue(&hue, saturation:&saturation, brightness:nil, alpha:nil)
+                color = UIColor(hue:hue, saturation:min(1,saturation*1.6), brightness:0.24, alpha:1)
+            } else {
+                color = source.withAlphaComponent(1)
+            }
+        }
+    }
     static let cache = NSCache<NSString, UIImage>()
 
-    static func tile(_ character: Character, index: Int, size: CGFloat, scale: CGFloat) -> UIImage {
+    static func tile(_ character: Character, index: Int, size: CGFloat, scale: CGFloat, ink: Ink) -> UIImage {
         let variant = (index + Int(character.unicodeScalars.first?.value ?? 0)) % 7
-        let key = "\(character)|\(variant)|\(size)|\(scale)" as NSString
+        let key = "\(character)|\(variant)|\(size)|\(scale)|\(ink.key)" as NSString
         let tile: UIImage
         if let cached = cache.object(forKey: key) {
             tile = cached
@@ -11514,7 +11694,7 @@ private enum CutPaperLyrics {
             let base = UIFont.systemFont(ofSize: size * (0.82 + CGFloat(variant % 3) * 0.04), weight: weight)
             let descriptor = variant % 3 == 0 ? base.fontDescriptor.withDesign(.serif) : nil
             let font = descriptor.map { UIFont(descriptor: $0, size: base.pointSize) } ?? base
-            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor(white: 0.12, alpha: 1)]
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink.color]
             let letter = String(character) as NSString
             let measured = letter.size(withAttributes: attrs)
             let paper = CGSize(width: ceil(measured.width + size * 0.09), height: ceil(font.lineHeight))
@@ -11525,7 +11705,7 @@ private enum CutPaperLyrics {
                 let ctx = renderer.cgContext
                 ctx.translateBy(x: bounds.width / 2, y: bounds.height / 2 + CGFloat(variant % 3 - 1) * size * 0.05)
                 ctx.rotate(by: CGFloat(variant - 3) * 0.033)
-                UIColor(red: 1, green: 0.96 - CGFloat(variant % 3) * 0.025, blue: 0.89, alpha: 1).setFill()
+                UIColor(red: 1, green: 0.96 - CGFloat(variant % 3) * 0.025, blue: 0.89, alpha: 0.5).setFill()
                 ctx.fill(CGRect(x: -paper.width / 2, y: -paper.height / 2, width: paper.width, height: paper.height))
                 letter.draw(at: CGPoint(x: -measured.width / 2, y: -measured.height / 2), withAttributes: attrs)
             }
@@ -11537,6 +11717,7 @@ private enum CutPaperLyrics {
 }
 
 private struct PaperLyricSentence: View {
+    let titleColor: Color
     let text: String
     let size: CGFloat
     let scale: CGFloat
@@ -11546,10 +11727,11 @@ private struct PaperLyricSentence: View {
     var playbackTime: TimeInterval
 
     var body: some View {
+        let ink = CutPaperLyrics.Ink(titleColor)
         let words = Self.words(in: text)
         let tiles = words.enumerated().map { offset, word in
             word.text.enumerated().map { index, character in
-                Image(uiImage: CutPaperLyrics.tile(character, index: word.start + index, size: size, scale: scale))
+                Image(uiImage: CutPaperLyrics.tile(character, index: word.start + index, size: size, scale: scale, ink: ink))
             }
         }
         let revealTimes = wordRevealTimes(words)
@@ -12130,7 +12312,7 @@ private struct SyncedLyricsPairView: View {
                 .font(lyricFont(size: 29 * fontScale, text: text))
                 .frame(maxWidth: 265 * fontScale, alignment: .leading)
         } else {
-            PaperLyricSentence(text: text, size: 29 * fontScale, scale: displayScale, animate: animate, centered: containerHeight != nil,
+            PaperLyricSentence(titleColor: palette.primaryText, text: text, size: 29 * fontScale, scale: displayScale, animate: animate, centered: containerHeight != nil,
                               glyphTimes: lines.indices.contains(currentIndex) ? lines[currentIndex].glyphTimes : [],
                               playbackTime: time ?? lyricClock)
                 .frame(maxWidth: 265 * fontScale, alignment: .leading)

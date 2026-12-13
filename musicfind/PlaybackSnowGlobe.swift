@@ -1,6 +1,15 @@
 import SwiftUI
 
-enum PlaybackSnowStyle: String { case globe, falling, off }
+enum PlaybackSnowStyle: String {
+    case globe, falling, both, off
+    var hasGlobe: Bool { self == .globe || self == .both }
+    var hasFalling: Bool { self == .falling || self == .both }
+    func toggling(_ style: Self) -> Self {
+        if self == style { return .off }
+        if self == .both { return style == .globe ? .falling : .globe }
+        return self == .off ? style : .both
+    }
+}
 
 enum SnowObstacle: Hashable { case play, close, share, artwork, progress }
 

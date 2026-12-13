@@ -27,7 +27,9 @@ struct musicfindApp: App {
         WindowGroup {
             Group {
 #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("--record-rack-preview") {
+                if ProcessInfo.processInfo.arguments.contains("--ink-demo") {
+                    InkDemo()
+                } else if ProcessInfo.processInfo.arguments.contains("--record-rack-preview") {
                     RecordRackPreview()
                 } else if ProcessInfo.processInfo.arguments.contains("--card-surge-test") {
                     CardSongSurgePreview()
