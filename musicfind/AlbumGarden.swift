@@ -27,12 +27,47 @@ private final class GardenSway {
 
 // Vote by chroma, so white lettering and black margins do not wash out the petals.
 private struct GardenPigment: Hashable {
-    let bin: Int
-    func tone(_ saturation: Double, _ brightness: Double) -> Color {
-        Color(hue: Double(max(0,bin))/36, saturation: bin < 0 ? 0 : saturation, brightness: brightness)
+    let sky: Double
+    let glow: Double
+    let accent: Double
+    let light: Double
+
+    func tone(_ hue: Double, _ saturation: Double, _ brightness: Double) -> Color {
+        Color(hue:hue, saturation:saturation, brightness:brightness)
     }
+
+    // Keep bright chartreuse and mint out of the petals, including reflected light.
+    private func botanical(_ hue: Double, _ saturation: Double, _ value: Double) -> Color {
+        let degrees = hue*360
+        if (48...185).contains(degrees) {
+            let cool = degrees >= 125
+            return tone(cool ? 0.58 : 0.105, min(saturation,0.16), min(value,0.93))
+        }
+        return tone(hue,saturation,value)
+    }
+
+    func reflected(_ i: Int, near: Bool) -> Color {
+        let hue = i == 2 || i == 8 ? accent : sky
+        return botanical(hue, i == 3 ? 0.18 : near ? 0.28 : 0.32, 0.90)
+    }
+
+    func petal(_ i: Int) -> Color {
+        switch i {
+        case 0: return botanical(glow, 0.26, 0.97)
+        case 1: return botanical(glow, 0.21, 0.97)
+        case 2, 8: return botanical(sky, 0.23, 0.94)
+        case 7: return botanical(accent, 0.27, 0.97)
+        case 4: return botanical(accent, 0.34, 0.91)
+        case 5, 6, 10: return botanical(accent, 0.32, 0.94)
+        case 3: return botanical(glow, 0.14, 0.93)
+        default: return botanical(sky, 0.27, 0.95)
+        }
+    }
+
     init(artwork: UIImage?, fallback: Color) {
         var votes = [Double](repeating: 0, count: 36)
+        var luminance = 0.0
+        var weight = 0.0
         if let cg = artwork?.cgImage {
             var pixels = [UInt8](repeating: 0, count: 24*24*4)
             pixels.withUnsafeMutableBytes { bytes in
@@ -44,6 +79,8 @@ private struct GardenPigment: Hashable {
             }
             for i in stride(from:0,to:pixels.count,by:4) {
                 let r = Double(pixels[i]), g = Double(pixels[i+1]), b = Double(pixels[i+2])
+                luminance += (0.2126*r+0.7152*g+0.0722*b)/255
+                weight += Double(pixels[i+3])/255
                 let top = max(r,g,b), delta = top-min(r,g,b)
                 guard delta > 20, top > 44 else { continue }
                 let sector = top == r ? (g-b)/delta : top == g ? 2+(b-r)/delta : 4+(r-g)/delta
@@ -52,16 +89,27 @@ private struct GardenPigment: Hashable {
                 votes[(index+35)%36] += delta*0.45
                 votes[(index+1)%36] += delta*0.45
             }
-            let best = votes.indices.max { votes[$0] < votes[$1] } ?? 0
-            bin = votes[best] > 550 ? best : -1
-        } else {
-            var hue: CGFloat = 0, saturation: CGFloat = 0
-            UIColor(fallback).getHue(&hue,saturation:&saturation,brightness:nil,alpha:nil)
-            bin = saturation > 0.12 ? Int((hue*36).rounded())%36 : -1
         }
+        // Separate peaks on the colour wheel so one dominant hue cannot
+        // occupy all three roles. Derive neighbours for monochrome covers.
+        func peak(awayFrom others: [Int]) -> Int? {
+            let candidates = votes.indices.filter { i in
+                votes[i] > 550 && others.allSatisfy { abs(i-$0) >= 4 && abs(i-$0) <= 32 }
+            }
+            return candidates.max { votes[$0] < votes[$1] }
+        }
+        var hue: CGFloat = 0, saturation: CGFloat = 0
+        UIColor(fallback).getHue(&hue,saturation:&saturation,brightness:nil,alpha:nil)
+        let main = peak(awayFrom:[]) ?? (saturation > 0.12 ? Int(hue*36)%36 : 21)
+        let warm = main <= 6 || main >= 32
+        let second = peak(awayFrom:[main]) ?? (main + (warm ? 4 : 31))%36
+        let third = peak(awayFrom:[main,second]) ?? (main + (warm ? 30 : 5))%36
+        sky = Double(main)/36
+        glow = Double(second)/36
+        accent = Double(third)/36
+        light = weight > 0 ? min(1,luminance/weight*1.45) : 0.55
     }
 }
-
 @MainActor private final class GardenLayers {
     static let meadow = blades(far:true)
     static let grass = blades(far:false)
@@ -94,9 +142,9 @@ private struct GardenPigment: Hashable {
                 leaf.move(to:CGPoint(x:-w*0.45,y:0))
                 leaf.addQuadCurve(to:tip,control:CGPoint(x:mid.x-w,y:mid.y))
                 leaf.addQuadCurve(to:CGPoint(x:w*0.45,y:0),control:CGPoint(x:mid.x+w,y:mid.y))
-                let green = Color(hue:0.23+0.04*sin(Double(k)),saturation:0.39,brightness:0.48+0.13*sin(Double(k)*3))
+                let green = Color(hue:0.30+0.035*sin(Double(k)),saturation:0.57,brightness:0.48+0.13*sin(Double(k)*3))
                 blade.fill(leaf,with:.linearGradient(Gradient(colors:[
-                    Color(red:0.03,green:0.17,blue:0.13),green,Color(red:0.64,green:0.71,blue:0.47)
+                    Color(red:0.03,green:0.17,blue:0.13),green,Color(red:0.46,green:0.74,blue:0.36)
                 ]),startPoint:.zero,endPoint:tip))
             }
         }.frame(width:400,height:120)
@@ -137,6 +185,18 @@ private struct GardenScene: View {
     ]
 
     private static let pivots: [CGPoint] = [(144,278),(65,444),(296,294),(334,418),(310,667),(165,414),(99,609),(132,537),(355,209),(229,382),(113,715)].map { CGPoint(x:$0.0,y:$0.1) }
+    // A quadratic blend keeps the weights and their slopes continuous through
+    // mid-focus. Add premultiplied samples locally so overlapping petals don't dim.
+    private func focusedImage(_ name: String, depth: Double) -> some View {
+        let sharp = 1 - depth
+        return ZStack {
+            Image(name).resizable().opacity(sharp*sharp)
+            Image(name+"Mid").resizable().opacity(2*sharp*depth).blendMode(.plusLighter)
+            Image(name+"Far").resizable().opacity(depth*depth).blendMode(.plusLighter)
+        }
+        .compositingGroup()
+    }
+
     // Register the original flower heads by their calyx, not their crop centre.
     // This preserves the overlap and veins as each head changes orientation.
     private func flowerHead(_ source: Int, at point: CGPoint, scale: CGFloat,
@@ -144,12 +204,8 @@ private struct GardenScene: View {
         let crop = Self.planes[source].insetBy(dx:-30, dy:-30)
         let root = Self.pivots[source]
         let anchor = UnitPoint(x:(root.x-crop.minX)/crop.width, y:(root.y-crop.minY)/crop.height)
-        let soft = focus*focus
-        let name = "GardenFocus\(source)"
-        return ZStack {
-            Image(name).resizable().opacity(1-soft)
-            Image(name+"Mid").resizable().opacity(soft)
-        }
+        let soft = focus * (0.65 + 0.35 * focus)
+        return focusedImage("GardenFocus\(source)", depth:0.69*soft)
         .frame(width:crop.width*scale,height:crop.height*scale)
         .rotationEffect(.degrees(angle),anchor:anchor)
         .opacity(opacity*(1-0.55*soft))
@@ -169,7 +225,7 @@ private struct GardenScene: View {
         let phase = (t-delay)*2*Double.pi/period
         let wave = sin(t*1.43+Double(i))
         let distance = (1-cos(phase + 0.21*wave))/2
-        let focus = distance*distance*(3-2*distance)
+        let focus = distance * (0.8 + 0.2 * distance * (3 - 2 * distance))
         let zoom = right ? 1.18-0.34*distance : near ? 1.12-0.24*distance : 1.06-0.15*distance
         let pivot = Self.pivots[i]
         let anchor = UnitPoint(x:(pivot.x-r.minX)/r.width,y:(pivot.y-r.minY)/r.height)
@@ -197,30 +253,30 @@ private struct GardenScene: View {
         let yaw = branch ? 36*cos(turn)+10*sway.x+5*wave : 0
         let pitch = branch ? 23*sin(nod)+9*sway.y+5*wind-6*lag.y : 0
         let name = "GardenFocus\(i)"
-        let blend = branch ? 1.55*focus*focus : focus*2
+        let depth = branch ? 0.76 * focus * (0.55 + 0.45 * focus) : focus
         let haze = right ? 0.28 + 0.47*focus : 1.0
-        // Only the two adjacent focus levels are visible. Their transparent margins
-        // keep the bokeh attached to the same pivot as the sharp image.
         return ZStack {
-            if blend < 1 { Image(name).resizable().opacity((1-blend)*haze) }
-            Image(name+"Mid").resizable().opacity((1-abs(blend-1))*haze)
-            if blend > 1 { Image(name+"Far").resizable().opacity((blend-1)*haze) }
+            focusedImage(name, depth:depth).opacity(haze)
             let point = CGPoint(x:(pivot.x-r.midX)*s,y:(pivot.y-r.midY)*s)
             if i == 2 {
                 flowerHead(1, at:point, scale:0.79*s, angle:144+5*wind, focus:focus, opacity:0.92)
-            } else if i == 3 {
-                flowerHead(7, at:point, scale:1.11*s, angle:-64+6*wind, focus:focus, opacity:0.98)
-            } else if i == 4 {
-                flowerHead(0, at:point, scale:1.06*s, angle:119+5*wind, focus:focus, opacity:0.95)
+            } else if i == 3 || i == 4 {
+                let upper = i == 3
+                flowerHead(upper ? 7 : 0, at:point, scale:(upper ? 1.12 : 1.03)*s,
+                           angle:(upper ? -48 : 112) + 5*wind, focus:focus, opacity:0.86)
             } else if i == 8 {
                 flowerHead(7, at:CGPoint(x:point.x+12*s,y:point.y-47*s),
                            scale:0.49*s, angle:63+7*wind, focus:focus, opacity:0.87)
             }
         }
-            .saturation(0)
-            .brightness(near ? 0.23 : branch ? 0.24 : 0.19)
-            .colorMultiply(pigment.tone(near ? 0.07 : branch ? 0.10 : 0.19, 1))
             .frame(width:r.width*s,height:r.height*s)
+            .colorEffect(ShaderLibrary.gardenGlaze(
+                .float2((pivot.x-r.minX)*s,(pivot.y-r.minY)*s),
+                .float([74,75,62,69,78,36,40,59,64,58,68][i]*s),
+                .color(pigment.petal(i)),
+                .color(pigment.reflected(i, near: near)),
+                .float(yaw/50)))
+            .opacity(i == 5 ? 0.46 : 1)
             .scaleEffect(zoom, anchor:anchor)
             .rotation3DEffect(.degrees(yaw),axis:(x:0,y:1,z:0),anchor:anchor,perspective:0.38)
             .rotation3DEffect(.degrees(pitch),axis:(x:1,y:0,z:0),anchor:anchor,perspective:0.38)
@@ -230,14 +286,22 @@ private struct GardenScene: View {
     var body: some View {
         let w = size.width, h = size.height
         ZStack {
-            LinearGradient(colors:[pigment.tone(0.53,0.74), pigment.tone(0.37,0.84), pigment.tone(0.64,0.31)],
-                           startPoint:.top,endPoint:.bottom)
-            RadialGradient(colors:[pigment.tone(0.18,0.98).opacity(0.81),.clear],
-                           center:UnitPoint(x:0,y:0.38),startRadius:0,endRadius:w*0.96)
+            let daylight = pigment.light
+            LinearGradient(stops:[
+                .init(color:pigment.tone(pigment.sky,0.49,0.40+0.39*daylight),location:0),
+                .init(color:pigment.tone(pigment.sky,0.26,0.56+0.26*daylight),location:0.36),
+                .init(color:pigment.tone(pigment.accent,0.33,0.45+0.27*daylight),location:0.69),
+                .init(color:pigment.tone(pigment.accent,0.58,0.24),location:1)
+            ],startPoint:.topTrailing,endPoint:.bottomLeading)
+            RadialGradient(colors:[pigment.tone(pigment.glow,0.32,0.88).opacity(0.89),.clear],
+                           center:UnitPoint(x:0.02,y:0.38),startRadius:0,endRadius:w*1.04)
+            RadialGradient(colors:[pigment.tone(pigment.accent,0.45,0.76).opacity(0.52),.clear],
+                           center:UnitPoint(x:0.98,y:0.27),startRadius:0,endRadius:w*0.82)
             ForEach([5,6,9,8,10,3,2,4,7,1,0], id: \.self) { i in plane(i) }
-            LinearGradient(colors:[pigment.tone(0.42,0.95).opacity(0.32),.clear],
-                           startPoint:.leading,endPoint:.trailing)
-            Image(uiImage:GardenLayers.meadow).resizable().saturation(0).colorMultiply(pigment.tone(0.3,1))
+            // Keep the translucent grass green even over warm album artwork.
+            LinearGradient(colors:[.clear, Color(red:0.07,green:0.24,blue:0.13).opacity(0.85)],
+                           startPoint:UnitPoint(x:0.5,y:0.87),endPoint:.bottom)
+            Image(uiImage:GardenLayers.meadow).resizable()
                 .frame(width:w*1.12,height:h*0.155)
                 .offset(x:sin(t*0.84)*3,y:h*0.425)
                 .opacity(0.46)
@@ -275,7 +339,7 @@ struct AlbumGarden: View {
                     GardenScene(t:t,size:geo.size,pigment:pigment,sway:sway,lag:spring.lag).frame(width:w,height:h).clipped()
                     Image(uiImage:GardenLayers.glass).resizable(resizingMode:.tile).opacity(0.27)
                     LinearGradient(stops:[.init(color:.clear,location:0.48),.init(color:.black.opacity(0.06),location:0.73),.init(color:.black.opacity(0.62),location:0.94)],startPoint:.top,endPoint:.bottom)
-                    Image(uiImage:GardenLayers.grass).resizable().saturation(0).colorMultiply(pigment.tone(0.3,1))
+                    Image(uiImage:GardenLayers.grass).resizable()
                         .frame(width:w*1.12,height:h*0.135)
                         .opacity(0.38)
                         .offset(x:sin(t*1.4)*6,y:h*0.435)

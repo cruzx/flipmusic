@@ -100,3 +100,25 @@ float cloud(float2 p) {
     }
     return c+half4(half3(.18*rim*rim),0)*c.a;
 }
+
+// Retain the photographed veins and pollen while glazing the translucent tissue.
+[[ stitchable ]] half4 gardenGlaze(float2 position, half4 sampleColor, float2 centre,
+                                  float radius, half4 pigment, half4 reflected, float turn) {
+    if (sampleColor.a < 0.002h) return half4(0);
+    half3 src = sampleColor.rgb / sampleColor.a;
+    half2 uv = half2((position-centre)/radius);
+    half d = length(uv);
+    half tip = smoothstep(0.10h, 0.97h, d);
+    half sun = saturate(0.53h - dot(uv,half2(0.36h+half(turn)*0.14h,0.27h)));
+    half value = dot(src,half3(0.28h,0.58h,0.14h));
+    half tint = smoothstep(0.04h, 0.86h, d + (sun-0.5h)*0.22h);
+    half3 glaze = mix(reflected.rgb,pigment.rgb,0.35h+0.62h*tint);
+    half3 rgb = glaze * min(1.0h,0.35h+value*0.72h+0.085h*sun+0.045h*tip);
+    // Lift only the sunlit rim, preserving chroma in translucent midtones.
+    rgb = mix(rgb,half3(1.0h,0.98h,0.94h),sun*tip*0.29h);
+    half core = 1.h-smoothstep(0.08h,0.48h,d);
+    half pollen = smoothstep(0.08h,0.52h,src.r-src.b)*core*0.74h;
+    rgb = mix(rgb,half3(1.h,0.76h,0.43h),core*0.22h);
+    rgb = mix(rgb,half3(1.h,0.70h,0.21h)*(0.63h+value*0.64h),pollen);
+    return half4(saturate(rgb)*sampleColor.a,sampleColor.a);
+}
